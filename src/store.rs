@@ -1,0 +1,360 @@
+//! One SQLite store. WAL, explicit transactions, one writer per state.
+
+use rusqlite::{params, Connection};
+use std::path::{Path, PathBuf};
+
+pub type R<T> = Result<T, crate::Error>;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const DDL: &str = r#"
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS event(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS event_kind ON event(kind, id);
+
+CREATE TABLE IF NOT EXISTS thread(
+  key TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT, meta TEXT,
+  created_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS trigger(
+  id TEXT PRIMARY KEY, thread TEXT NOT NULL, source TEXT NOT NULL,
+  actor TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, meta TEXT,
+  disposition TEXT NOT NULL DEFAULT 'pending');
+CREATE INDEX IF NOT EXISTS trigger_thread ON trigger(thread, at);
+CREATE INDEX IF NOT EXISTS trigger_disp ON trigger(disposition, at);
+
+CREATE TABLE IF NOT EXISTS eval(
+  id TEXT PRIMARY KEY, thread TEXT NOT NULL, trigger_ids TEXT NOT NULL,
+  state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, decided_at TEXT);
+CREATE INDEX IF NOT EXISTS eval_state ON eval(state, created_at);
+
+CREATE TABLE IF NOT EXISTS decision(
+  id TEXT PRIMARY KEY, eval TEXT, trigger TEXT, outcome TEXT NOT NULL,
+  strength TEXT, scope TEXT, reason TEXT, at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS ticket(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL,
+  stage TEXT NOT NULL, mandate TEXT NOT NULL, origin TEXT NOT NULL,
+  thread TEXT NOT NULL, scope TEXT NOT NULL, dir TEXT,
+  created_at TEXT NOT NULL, ended_at TEXT, outcome TEXT);
+CREATE INDEX IF NOT EXISTS ticket_state ON ticket(state, created_at);
+
+CREATE TABLE IF NOT EXISTS subscription(
+  ticket TEXT NOT NULL, thread TEXT NOT NULL, own INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY(ticket, thread));
+
+CREATE TABLE IF NOT EXISTS assignment(
+  id TEXT PRIMARY KEY, ticket TEXT NOT NULL, state TEXT NOT NULL,
+  pid INTEGER, started_at TEXT, ended_at TEXT, error TEXT);
+CREATE INDEX IF NOT EXISTS assignment_state ON assignment(state);
+CREATE INDEX IF NOT EXISTS assignment_ticket ON assignment(ticket);
+
+CREATE TABLE IF NOT EXISTS input(
+  id TEXT PRIMARY KEY, ticket TEXT NOT NULL, trigger TEXT, kind TEXT NOT NULL,
+  text TEXT, at TEXT NOT NULL, read_at TEXT);
+CREATE INDEX IF NOT EXISTS input_ticket ON input(ticket, at);
+
+CREATE TABLE IF NOT EXISTS report(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL,
+  assignment TEXT, kind TEXT NOT NULL, text TEXT, question TEXT,
+  at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS report_ticket ON report(ticket, id);
+
+CREATE TABLE IF NOT EXISTS reply(
+  id TEXT PRIMARY KEY, ticket TEXT, trigger TEXT, purpose TEXT NOT NULL,
+  channel TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL,
+  at TEXT NOT NULL, sent_at TEXT);
+CREATE INDEX IF NOT EXISTS reply_state ON reply(state, at);
+
+CREATE TABLE IF NOT EXISTS effect(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key TEXT NOT NULL,
+  payload TEXT NOT NULL, state TEXT NOT NULL, due_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  created_at TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS effect_live ON effect(kind, key)
+  WHERE state IN ('due','running');
+CREATE INDEX IF NOT EXISTS effect_due ON effect(state, due_at);
+
+CREATE TABLE IF NOT EXISTS session(
+  id TEXT PRIMARY KEY, role TEXT NOT NULL, ticket TEXT, model TEXT,
+  created_at TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 0);
+
+CREATE TABLE IF NOT EXISTS message(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
+  role TEXT NOT NULL, content TEXT NOT NULL, at TEXT NOT NULL, meta TEXT);
+CREATE INDEX IF NOT EXISTS message_session ON message(session, id);
+
+CREATE TABLE IF NOT EXISTS memory(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+  seq INTEGER NOT NULL, day TEXT NOT NULL, text TEXT NOT NULL,
+  UNIQUE(scope, seq));
+
+CREATE TABLE IF NOT EXISTS block(
+  scope TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL,
+  text TEXT NOT NULL, PRIMARY KEY(scope, lo, hi));
+
+CREATE TABLE IF NOT EXISTS blob(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL,
+  text TEXT NOT NULL, at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS blob_ref ON blob(ref);
+
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS problem(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, ref TEXT,
+  text TEXT NOT NULL, at TEXT NOT NULL, cleared INTEGER NOT NULL DEFAULT 0);
+"#;
+
+/// Exposed so unit tests can build an in-memory store with the real schema.
+pub const DDL_FOR_TESTS: &str = DDL;
+
+pub fn open(path: &Path) -> R<Connection> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        restrict(dir);
+    }
+    let _fresh = !path.exists();
+    let conn = Connection::open(path)?;
+    // Always re-assert permissions: the store must be owner-only even if it
+    // was previously opened with a permissive umask.
+    restrict(path);
+    // Also restrict WAL/SHM sidecars if they exist.
+    if let Some(dir) = path.parent() {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = dir.join(format!("{}{}", stem, suffix));
+            if sidecar.exists() {
+                restrict(&sidecar);
+            }
+        }
+    }
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    conn.execute_batch(DDL)?;
+    conn.execute(
+        "INSERT INTO meta(k,v) VALUES('schema',?1) ON CONFLICT(k) DO NOTHING",
+        params![SCHEMA_VERSION.to_string()],
+    )?;
+    Ok(conn)
+}
+
+/// Owner-only permissions.  The store holds prompts, tool output and replies;
+/// other local users have no business reading them.
+#[cfg(unix)]
+pub fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o077 != 0 {
+            perms.set_mode(0o700);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn restrict(_path: &Path) {}
+
+pub fn open_default() -> R<Connection> {
+    open(&crate::config::db_path())
+}
+
+/// One write transaction. rusqlite's `Connection` is `!Sync`, so every writer
+/// owns its connection; SQLite serialises across processes with WAL.
+pub fn with_tx<T, F>(conn: &mut Connection, f: F) -> R<T>
+where
+    F: FnOnce(&rusqlite::Transaction) -> R<T>,
+{
+    let tx = conn.transaction()?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+pub fn emit(
+    conn: &Connection,
+    kind: &str,
+    reference: Option<&str>,
+    data: serde_json::Value,
+) -> R<()> {
+    conn.execute(
+        "INSERT INTO event(at,kind,ref,data) VALUES(?1,?2,?3,?4)",
+        params![
+            crate::util::now(),
+            kind,
+            reference,
+            if data.is_null() {
+                None
+            } else {
+                Some(data.to_string())
+            }
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn kv_get(conn: &Connection, k: &str) -> Option<serde_json::Value> {
+    conn.query_row("SELECT v FROM kv WHERE k=?1", params![k], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|v| serde_json::from_str(&v).ok())
+}
+
+pub fn kv_set(conn: &Connection, k: &str, v: &serde_json::Value) -> R<()> {
+    conn.execute(
+        "INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        params![k, v.to_string()],
+    )?;
+    Ok(())
+}
+
+pub fn kv_del(conn: &Connection, k: &str) -> R<()> {
+    conn.execute("DELETE FROM kv WHERE k=?1", params![k])?;
+    Ok(())
+}
+
+pub fn problem(conn: &Connection, code: &str, reference: &str, text: &str) -> R<()> {
+    conn.execute(
+        "INSERT INTO problem(code,ref,text,at) VALUES(?1,?2,?3,?4)",
+        params![code, reference, text, crate::util::now()],
+    )?;
+    Ok(())
+}
+
+pub fn problems(conn: &Connection) -> R<Vec<(String, String, String, String)>> {
+    let mut st = conn.prepare(
+        "SELECT code, COALESCE(ref,''), text, at FROM problem WHERE cleared=0 ORDER BY id",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn db_path() -> PathBuf {
+    crate::config::db_path()
+}
+
+/// Count helper used by tests and doctor.
+pub fn count(conn: &Connection, table: &str) -> i64 {
+    let sql = format!("SELECT COUNT(*) FROM {}", table);
+    conn.query_row(&sql, [], |r| r.get(0)).unwrap_or(0)
+}
+
+/// Keep the store bounded.  Tool output and transcripts are working memory,
+/// not the permanent log: past the window they are noise.  The memory log is
+/// append-only and is never touched (I1).
+///
+/// Returns `(blobs dropped, messages dropped)`.
+pub fn retention(conn: &Connection, keep_days: i64) -> R<(usize, usize)> {
+    let cutoff = crate::util::iso(crate::util::unix_now() - keep_days * 86_400);
+    let blobs = conn.execute("DELETE FROM blob WHERE at < ?1", params![cutoff])?;
+    let messages = conn.execute("DELETE FROM message WHERE at < ?1", params![cutoff])?;
+    Ok((blobs, messages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(DDL_FOR_TESTS).unwrap();
+        conn
+    }
+
+    #[test]
+    fn retention_drops_old_output_and_transcripts() {
+        let conn = mem();
+        let old = crate::util::iso(crate::util::unix_now() - 40 * 86_400);
+        let fresh = crate::util::now();
+        conn.execute(
+            "INSERT INTO blob(ref,text,at) VALUES('old','x',?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob(ref,text,at) VALUES('new','x',?1)",
+            params![fresh],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(session,role,content,at) VALUES('s','tool','x',?1)",
+            params![old],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(session,role,content,at) VALUES('s','tool','x',?1)",
+            params![fresh],
+        )
+        .unwrap();
+        assert_eq!(retention(&conn, 30).unwrap(), (1, 1));
+        // The memory log is permanent: retention never touches it.
+        conn.execute(
+            "INSERT INTO memory(scope,seq,day,text) VALUES('global',0,'2026-01-01','a fact')",
+            [],
+        )
+        .unwrap();
+        retention(&conn, 30).unwrap();
+        assert_eq!(count(&conn, "memory"), 1);
+    }
+
+    #[test]
+    fn retention_keeps_everything_inside_the_window() {
+        let conn = mem();
+        conn.execute(
+            "INSERT INTO blob(ref,text,at) VALUES('b','x',?1)",
+            params![crate::util::now()],
+        )
+        .unwrap();
+        assert_eq!(retention(&conn, 30).unwrap(), (0, 0));
+        assert_eq!(count(&conn, "blob"), 1);
+    }
+
+    #[test]
+    fn opening_an_existing_store_restricts_it_again() {
+        let dir = std::env::temp_dir().join(format!("rushd-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rushd.db");
+        {
+            let _conn = open(&path).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            {
+                let _conn = open(&path).unwrap();
+                for name in ["rushd.db", "rushd.db-wal", "rushd.db-shm"] {
+                    let p = dir.join(name);
+                    if !p.exists() {
+                        continue;
+                    }
+                    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(
+                        mode & 0o077,
+                        0,
+                        "{} is readable by other users: {:o}",
+                        name,
+                        mode
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

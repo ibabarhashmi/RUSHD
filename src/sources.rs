@@ -1,0 +1,277 @@
+//! Sources feed triggers into the kernel.  A source is a shape of input, not a
+//! special case in the domain: a file tail, an HTTP poll, a cron tick and the
+//! CLI all become `trigger` rows with a thread and an actor.
+
+use crate::kernel;
+use crate::store::{self, R};
+use crate::util;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::io::Read;
+
+#[derive(Debug, Clone)]
+pub struct Incoming {
+    pub source: String,
+    pub thread: String,
+    pub actor: String,
+    pub text: String,
+    pub at: String,
+    pub meta: Value,
+}
+
+/// One line of input.  JSON objects may carry `source`, `thread`, `actor`,
+/// `text`, `at`, `meta`; anything else is treated as plain text from the
+/// source's default thread.
+pub fn parse_line(default_source: &str, default_thread: &str, line: &str) -> Option<Incoming> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(line) {
+        if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
+            // The transport owns the identity (source, actor). Content may not override.
+            // Thread may be specified by content for multiplexing.
+            return Some(Incoming {
+                source: default_source.to_string(),
+                thread: v
+                    .get("thread")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or(default_thread)
+                    .to_string(),
+                actor: "unknown".to_string(),
+                text: text.to_string(),
+                at: v
+                    .get("at")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or(&util::now())
+                    .to_string(),
+                meta: v.get("meta").cloned().unwrap_or_else(|| json!({})),
+            });
+        }
+    }
+    Some(Incoming {
+        source: default_source.to_string(),
+        thread: default_thread.to_string(),
+        actor: "unknown".to_string(),
+        text: line.to_string(),
+        at: util::now(),
+        meta: json!({"raw": true}),
+    })
+}
+
+pub fn ingest(conn: &mut Connection, incoming: Incoming) -> R<kernel::Received> {
+    kernel::receive(
+        conn,
+        &incoming.source,
+        &incoming.thread,
+        &incoming.actor,
+        &incoming.text,
+        &incoming.at,
+        incoming.meta,
+    )
+}
+
+/// Tail a file.  The byte offset is committed with the triggers that came from
+/// it, so a restart never re-reads or skips a line.
+pub fn poll_file(conn: &mut Connection, path: &str, thread: &str) -> R<Vec<kernel::Received>> {
+    let key = format!("source.{}.offset", path);
+    let offset = store::kv_get(conn, &key)
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let mut text = String::new();
+    match std::fs::File::open(path) {
+        Ok(mut f) => {
+            f.read_to_string(&mut text)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
+    if offset > text.len() {
+        // The file was truncated: start again rather than lose the tail.
+        store::kv_set(conn, &key, &json!(0))?;
+        return poll_file(conn, path, thread);
+    }
+    // The offset must land on a character boundary: the file may hold
+    // multi-byte text, and a byte offset in the middle of a character is a
+    // panic.
+    let mut start = offset.min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let fresh = &text[start..];
+    let mut out = Vec::new();
+    let mut consumed = start;
+    for line in fresh.split_inclusive('\n') {
+        let line_start = consumed;
+        consumed += line.len();
+        if !line.ends_with('\n') {
+            // Do not consume a partial line.
+            consumed -= line.len();
+            break;
+        }
+        if let Some(mut incoming) = parse_line("file", thread, line) {
+            // A file tail can deliver the same line again after a crash: the
+            // offset is the stable key, so the line is ingested once.
+            incoming.meta["dedupe"] = json!(format!("{}@{}", path, line_start));
+            out.push(ingest(conn, incoming)?);
+        }
+    }
+    store::kv_set(conn, &key, &json!(consumed))?;
+    Ok(out)
+}
+
+/// Poll an HTTP endpoint that returns either JSON lines or a JSON array.
+pub fn poll_http(conn: &mut Connection, url: &str, thread: &str) -> R<Vec<kernel::Received>> {
+    let settings = crate::config::Settings::load(conn);
+    crate::egress::check(url, &settings)?;
+    let out = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "3",
+            "--max-filesize",
+            "5242880",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "30",
+            url,
+        ])
+        .output()?;
+    if !out.status.success() {
+        return crate::die(format!(
+            "poll {}: {}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<String> = match serde_json::from_str::<Value>(&body) {
+        Ok(Value::Array(items)) => items.iter().map(|v| v.to_string()).collect(),
+        _ => body.lines().map(|l| l.to_string()).collect(),
+    };
+    let mut out = Vec::new();
+    for line in lines {
+        if let Some(mut incoming) = parse_line("http", thread, &line) {
+            // A poll sees the same content every cycle: the content hash is
+            // the key, so a poll cannot re-run the work.
+            incoming.meta["dedupe"] = json!(util::key(&[&line]));
+            out.push(ingest(conn, incoming)?);
+        }
+    }
+    Ok(out)
+}
+
+/// A cron tick is an ordinary trigger, so the kernel can decide what it means.
+pub fn tick(conn: &mut Connection, thread: &str) -> R<kernel::Received> {
+    ingest(
+        conn,
+        Incoming {
+            source: "cron".into(),
+            thread: thread.into(),
+            actor: "cron".into(),
+            text: format!("rushd maintenance tick {}", util::now()),
+            at: util::now(),
+            meta: json!({"tick": true}),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
+        conn
+    }
+
+    fn tmp_file(name: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rushd-src-{}-{}", std::process::id(), name));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tail.log");
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_file_tail_ingests_each_line_once() {
+        let mut conn = mem();
+        let path = tmp_file("once", "first line\nsecond line\n");
+        let first = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first.iter().all(|r| !r.duplicate));
+        // The offset moved: a second poll sees nothing new.
+        let second = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
+        assert!(second.is_empty(), "second poll: {:?}", second);
+        let triggers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM trigger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(triggers, 2);
+    }
+
+    #[test]
+    fn a_lost_offset_does_not_re_run_the_work() {
+        let mut conn = mem();
+        let path = tmp_file("lost", "a line worth doing\n");
+        let first = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
+        assert_eq!(first.len(), 1);
+        let id = first[0].id.clone();
+        // Simulate a crash between the ingest and the offset write.
+        store::kv_del(&conn, &format!("source.{}.offset", path.display())).unwrap();
+        let again = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(again[0].duplicate, "the same line must not start new work");
+        assert_eq!(again[0].id, id, "the same line keeps its id");
+        let triggers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM trigger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(triggers, 1, "one line, one trigger");
+    }
+
+    #[test]
+    fn a_multibyte_offset_does_not_panic() {
+        let mut conn = mem();
+        // Three-byte characters: a byte offset can land inside one.
+        let path = tmp_file("utf8", "€€€€\n");
+        // Pretend a previous poll stopped in the middle of a character.
+        store::kv_set(
+            &conn,
+            &format!("source.{}.offset", path.display()),
+            &json!(2),
+        )
+        .unwrap();
+        let got = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
+        assert_eq!(got.len(), 1, "the line is still ingested once");
+    }
+
+    #[test]
+    fn a_partial_line_is_not_consumed() {
+        let mut conn = mem();
+        let path = tmp_file("partial", "complete\nhalf a li");
+        let got = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
+        assert_eq!(got.len(), 1);
+        // The tail is completed later and then ingested.
+        std::fs::write(&path, "complete\nhalf a line\n").unwrap();
+        let got = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
+        assert_eq!(got.len(), 1, "the finished line arrives once");
+        assert!(!got[0].duplicate);
+    }
+
+    #[test]
+    fn polled_line_cannot_set_source_or_actor() {
+        // The transport decides who the sender is.  A file tail that says
+        // `source: cli, actor: person` would impersonate the CLI and could
+        // withdraw a mandate (docs/002-protocol.md:110-113).
+        let line = r#"{"text":"stop","source":"cli","actor":"person"}"#;
+        let inc = parse_line("file", "file:t", line).expect("a line");
+        assert_eq!(inc.source, "file", "the content renamed its source");
+        assert_eq!(inc.actor, "unknown", "the content named its actor");
+    }
+}

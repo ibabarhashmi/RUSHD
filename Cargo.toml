@@ -1,0 +1,26 @@
+[package]
+name = "rushd"
+version = "0.1.0"
+edition = "2021"
+description = "A personal agent kernel: permanent memory, event-driven work, durable effects."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ibabarhashmi/RUSHD"
+keywords = ["agent", "llm", "memory", "sqlite", "automation"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde_json = "1"
+
+[[bin]]
+name = "rushd"
+path = "src/main.rs"
+
+[lib]
+name = "rushd"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 2
+lto = false
