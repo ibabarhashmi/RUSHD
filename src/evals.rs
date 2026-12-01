@@ -120,7 +120,7 @@ impl Drop for Sandbox {
 
 // ---------------------------------------------------------------- gates
 
-pub fn names() -> [&'static str; 8] {
+pub fn names() -> [&'static str; 9] {
     [
         "memory",
         "kernel",
@@ -130,6 +130,7 @@ pub fn names() -> [&'static str; 8] {
         "adversarial",
         "doctor",
         "live",
+        "aar",
     ]
 }
 
@@ -143,6 +144,7 @@ pub fn run_named(name: &str) -> Outcome {
         "adversarial" => adversarial_gate(),
         "doctor" => doctor_gate(),
         "live" => live_gate(),
+        "aar" => aar_gate(),
         other => Outcome::fail(
             other,
             format!("unknown gate (one of {})", names().join(", ")),
@@ -193,6 +195,59 @@ fn doctor_gate() -> Outcome {
     match run() {
         Ok(d) => Outcome::pass("doctor", d),
         Err(e) => Outcome::fail("doctor", e.to_string()),
+    }
+}
+
+/// The AAR gate: a lesson that clears and returns is counted, not appended
+/// twice. This is the property `docs/001-architecture.md` G9 claims.
+fn aar_gate() -> Outcome {
+    let sb = Sandbox::new("aar");
+    let run = || -> R<String> {
+        let conn = sb.conn()?;
+        let root = sb.home().join("repo");
+        std::fs::create_dir_all(root.join("target"))?;
+        let backlog = "- [ ] one\n- [ ] two\n- [ ] three\n- [ ] four\n- [ ] five\n- [ ] six\n";
+        std::fs::write(root.join("TODO.md"), backlog)?;
+        std::fs::write(root.join("target/gate.log"), "FAIL  build\n")?;
+
+        let scope = config::default_project();
+        let (_, first) = crate::aar::write_at(&conn, &root)?;
+        if first.new < 2 {
+            return crate::die(format!("expected two new lessons, got {:?}", first));
+        }
+        if memory::len(&conn, &scope)? != first.new as i64 {
+            return crate::die("a lesson was not written to memory exactly once");
+        }
+
+        // The conditions clear.
+        std::fs::write(root.join("TODO.md"), "# TODO\n")?;
+        std::fs::remove_file(root.join("target/gate.log"))?;
+        let (_, quiet) = crate::aar::write_at(&conn, &root)?;
+        if quiet.new != 0 {
+            return crate::die("a cleared condition was recorded as new");
+        }
+
+        // They return: a recurrence, counted and not re-appended.
+        std::fs::write(root.join("TODO.md"), backlog)?;
+        std::fs::write(root.join("target/gate.log"), "FAIL  build\n")?;
+        let (text, back) = crate::aar::write_at(&conn, &root)?;
+        if back.repeated < 2 {
+            return crate::die(format!("the recurrence was not counted: {:?}", back));
+        }
+        if !text.contains("`gate-red` ×2") {
+            return crate::die(format!("the report lost the count:\n{}", text));
+        }
+        if memory::len(&conn, &scope)? != first.new as i64 {
+            return crate::die("a recurrence appended a duplicate memory line");
+        }
+        Ok(format!(
+            "{} lesson(s), {} repeat(s), 0 duplicates",
+            first.new, back.repeated
+        ))
+    };
+    match run() {
+        Ok(d) => Outcome::pass("aar", d),
+        Err(e) => Outcome::fail("aar", e.to_string()),
     }
 }
 

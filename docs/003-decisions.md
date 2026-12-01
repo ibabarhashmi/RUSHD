@@ -295,3 +295,35 @@ would fall back to the hosted endpoint and send the key to a host the
 operator never named. A key with a line break in it is refused too, because
 the key is written into a curl config file and a newline there would either
 break the file or smuggle another directive into it.
+
+## D14 — AAR lessons are counted by rising edge; gauges are not counted
+
+**Decision.** `rushd aar` gives every lesson a closed code and a stable
+identity, and counts it in the `kv` table under
+`lesson.<scope>.<code>.<hash>`. A lesson is counted when it *appears*, not when
+it is observed: present and not yet active increments the count and marks it
+active; present and already active changes nothing; absent clears the active
+flag and keeps the count. Codes split in two. `stale-handoff`, `gate-red`,
+`ticket-backlog` and `todo-backlog` are episodes, because a condition can
+clear and return. `effect-retry`, `stuck-limit` and `turn-budget` are gauges,
+because they are cumulative counters that never clear; counting them would
+count `rushd aar` invocations, not recurrences. `gate-red` is keyed by the
+failing line, so a different failure is a different lesson. Memory and
+`LESSONS.md` each get one entry on the first sighting only; the count is
+rendered in `AAR.md`.
+
+**Why.** The point of the review is to notice what keeps coming back. Appending
+the same sentence every run produces a file nobody reads and a number that
+measures how often the command was run. A rising edge is the only observable
+that means "this happened again", and it needs one bit of state per lesson,
+which the existing `kv` table already holds.
+
+**Alternatives.** Append every lesson and dedupe by text at read time
+(rejected: the duplicate is the bug, and dedupe loses the count). A `lesson`
+table with attempts and verdicts (deferred: it needs a schema version, a
+doctor invariant and an exposure unit, none of which exist yet). Counting
+gauge codes (rejected: the number would equal the number of `aar` runs).
+
+**Cost.** Counters are scoped to `config::default_project()`, so `rushd aar`
+run from another directory starts a separate count. Run it from the repo root.
+A corrupt counter row fails the run instead of silently resetting to one.

@@ -208,6 +208,22 @@ pub fn kv_get(conn: &Connection, k: &str) -> Option<serde_json::Value> {
     .and_then(|v| serde_json::from_str(&v).ok())
 }
 
+/// A kv read that tells "absent" apart from "malformed". `kv_get` folds both
+/// into `None`, which silently resets any counter that a corrupt row owns.
+pub fn kv_get_strict(conn: &Connection, k: &str) -> R<Option<serde_json::Value>> {
+    let raw = conn.query_row("SELECT v FROM kv WHERE k=?1", params![k], |r| {
+        r.get::<_, String>(0)
+    });
+    let raw = match raw {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let value =
+        serde_json::from_str(&raw).map_err(|e| crate::Error::Msg(format!("kv {}: {}", k, e)))?;
+    Ok(Some(value))
+}
+
 pub fn kv_set(conn: &Connection, k: &str, v: &serde_json::Value) -> R<()> {
     conn.execute(
         "INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
