@@ -1,0 +1,543 @@
+//! The `rushd` command.  Small surface, closed set: every command maps to one
+//! kernel operation.  No command invents behaviour the kernel lacks.
+
+use crate::config::{self, Settings};
+use crate::doctor;
+use crate::evals;
+use crate::kernel;
+use crate::loops;
+use crate::memory;
+use crate::server;
+use crate::sources;
+use crate::store::{self, R};
+use crate::util;
+use rusqlite::Connection;
+use serde_json::json;
+
+pub const USAGE: &str = r#"rushd — a personal agent kernel
+
+Usage: rushd <command> [args]
+
+Memory
+  init                          create the store and the work directory
+  wake [part] [T] [--scope S]  read the memory
+  note <text> [--scope S]      record one line (max 280 bytes)
+  recall <pattern> [--scope S] search the memory
+  zoom <a-b> [--scope S]       open a summary node
+  nap [scope]                  compress pending summaries
+  forget <a-b> [--scope S]     drop a summary and rebuild it
+
+Work
+  ask <text>                   take work on the cli thread and run it now
+  trigger <text> [--source S --thread T --actor A]
+  poll --file PATH | --url URL [--thread T]
+  tickets                      list open tickets
+  status                       store summary
+  serve [--http ADDR]          run the kernel loop (and the HTTP door)
+
+Brain and settings
+  brain                        show the brain specification
+  brain set <spec>             mock | cli:opencode | openai | ollama | local | nvidia | gemini | anthropic
+                               spec: <provider>[:<model>[@<base>]]
+                               local:qwen2.5@http://127.0.0.1:8000/v1   local server, no key
+  brain test                   ask the brain for one step
+  config                       show settings
+  config <KEY> <VALUE>         set one setting (numbers, true/false, lists)
+
+Checks
+  doctor [--strict]            check the invariants
+  eval [all|memory|kernel|effects|e2e|crash|adversarial|live]
+  aar                          after action review; writes AAR.md and LESSONS.md
+
+Handoff (compaction protocol)
+  handoff                      write HANDOFF.md from real state
+  handoff --check              gate: fail when the handoff is stale
+"#;
+
+pub fn run(args: &[String]) -> R<i32> {
+    let mut args = args.to_vec();
+    if args.is_empty() {
+        print!("{}", USAGE);
+        return Ok(0);
+    }
+    let cmd = args.remove(0);
+    match cmd.as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{}", USAGE);
+            Ok(0)
+        }
+        "version" | "--version" | "-V" => {
+            println!("rushd {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        "init" => cmd_init(),
+        "wake" => cmd_wake(&args),
+        "note" => cmd_note(&args),
+        "recall" => cmd_recall(&args),
+        "zoom" => cmd_zoom(&args),
+        "nap" => cmd_nap(&args),
+        "forget" => cmd_forget(&args),
+        "config" => cmd_config(&args),
+        "brain" => cmd_brain(&args),
+        "ask" => cmd_ask(&args),
+        "trigger" => cmd_trigger(&args),
+        "poll" => cmd_poll(&args),
+        "tickets" => cmd_tickets(),
+        "status" => cmd_status(),
+        "serve" => cmd_serve(&args),
+        "doctor" => cmd_doctor(&args),
+        "eval" => cmd_eval(&args),
+        "aar" => cmd_aar(),
+        "handoff" => cmd_handoff(&args),
+        other => crate::die(format!("unknown command `{}`. Run: rushd help", other)),
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+struct Opts {
+    positional: Vec<String>,
+    flags: Vec<(String, String)>,
+}
+
+fn parse_opts(args: &[String], value_flags: &[&str]) -> Opts {
+    let mut positional = Vec::new();
+    let mut flags = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.starts_with("--") {
+            let name = a.trim_start_matches("--").to_string();
+            if value_flags.contains(&name.as_str()) {
+                let value = args.get(i + 1).cloned().unwrap_or_default();
+                flags.push((name, value));
+                i += 2;
+                continue;
+            }
+            flags.push((name, "true".into()));
+        } else {
+            positional.push(a.clone());
+        }
+        i += 1;
+    }
+    Opts { positional, flags }
+}
+
+impl Opts {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.flags
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn has(&self, name: &str) -> bool {
+        self.flags.iter().any(|(k, _)| k == name)
+    }
+    fn scope(&self) -> String {
+        self.get("scope")
+            .map(|s| s.to_string())
+            .unwrap_or_else(config::default_project)
+    }
+}
+
+fn open() -> R<Connection> {
+    store::open(&config::db_path())
+}
+
+fn rest(args: &[String]) -> String {
+    args.join(" ").trim().to_string()
+}
+
+// ---------------------------------------------------------------- commands
+
+fn cmd_init() -> R<i32> {
+    let home = config::home();
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(config::work_root())?;
+    let conn = open()?;
+    let brain = config::brain_spec(&conn);
+    println!("rushd home: {}", home.display());
+    println!("store:      {}", config::db_path().display());
+    println!("work:       {}", config::work_root().display());
+    println!("brain:      {}", brain);
+    println!();
+    println!("Next: rushd ask \"rushd make a health endpoint\"");
+    Ok(0)
+}
+
+fn cmd_wake(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["scope"]);
+    let part: usize = o
+        .positional
+        .first()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let snapshot: Option<i64> = o.positional.get(1).and_then(|s| s.parse().ok());
+    let conn = open()?;
+    let budget = Settings::load(&conn).wake_lines;
+    print!(
+        "{}",
+        memory::wake(&conn, &o.scope(), budget, part, snapshot)?
+    );
+    Ok(0)
+}
+
+fn cmd_note(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["scope"]);
+    let text = rest(&o.positional);
+    if text.is_empty() {
+        return crate::die("note needs text: rushd note \"<one line>\"");
+    }
+    let conn = open()?;
+    let scope = o.scope();
+    let seq = memory::append(&conn, &scope, &util::today(), &text)?;
+    crate::effects::enqueue(&conn, "compress", &scope, json!({"scope": scope}), 1)?;
+    println!("noted #{} in {}", seq, scope);
+    Ok(0)
+}
+
+fn cmd_recall(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["scope"]);
+    let pattern = rest(&o.positional);
+    if pattern.is_empty() {
+        return crate::die("recall needs a pattern");
+    }
+    let conn = open()?;
+    print!("{}", memory::recall(&conn, &o.scope(), &pattern, 8000)?);
+    Ok(0)
+}
+
+fn cmd_zoom(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["scope"]);
+    let id = o.positional.first().cloned().unwrap_or_default();
+    let (lo, hi) = memory::parse_block(&id)?;
+    let conn = open()?;
+    print!("{}", memory::zoom(&conn, &o.scope(), lo, hi)?);
+    Ok(0)
+}
+
+fn cmd_nap(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["scope"]);
+    let scope = o.scope();
+    let mut conn = open()?;
+    let done = loops::compress(&mut conn, &scope, 64)?;
+    println!("compressed {} block(s) in {}", done, scope);
+    Ok(0)
+}
+
+fn cmd_forget(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["scope"]);
+    let id = o.positional.first().cloned().unwrap_or_default();
+    let (lo, hi) = memory::parse_block(&id)?;
+    let conn = open()?;
+    println!("{}", memory::forget(&conn, &o.scope(), lo, hi)?);
+    Ok(0)
+}
+
+fn cmd_config(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &[]);
+    let conn = open()?;
+    if o.positional.is_empty() {
+        let s = Settings::load(&conn);
+        println!("brain:        {}", config::brain_spec(&conn));
+        println!("wake_lines:   {}", s.wake_lines);
+        println!("entry_chars:  {}", s.entry_chars);
+        println!("part_chars:   {}", s.part_chars);
+        println!("part_lines:   {}", s.part_lines);
+        println!("nap_batch:    {}", s.nap_batch);
+        println!("max_workers:  {}", s.max_workers);
+        println!("max_turns:    {}", s.max_turns);
+        println!("stuck_secs:   {}", s.stuck_secs);
+        println!("shell_time:   {}", s.shell_timeout);
+        println!("inline_chars: {}", s.inline_chars);
+        println!("spill_chars:  {}", s.spill_chars);
+        println!("pass_secs:    {}", s.pass_secs);
+        println!("mode:         {}", s.mode);
+        println!("reply_words:  {}", s.reply_words);
+        println!("allow_bash:   {}", s.allow_bash);
+        println!("egress_allow: {}", s.egress_allow.join(","));
+        println!("policy_allow: {}", s.policy_allow.join(","));
+        println!("retention_days: {}", s.retention_days);
+        println!("home:         {}", config::home().display());
+        return Ok(0);
+    }
+    let key = o.positional[0].clone();
+    let value = rest(&o.positional[1..]);
+    let parsed = config::parse_value(&key, &value)?;
+    Settings::save(&conn, &key, parsed)?;
+    println!("{} = {}", key, value);
+    Ok(0)
+}
+
+fn cmd_brain(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &[]);
+    let conn = open()?;
+    if o.positional.first().map(|s| s.as_str()) == Some("set") {
+        let spec = o.positional.get(1).cloned().unwrap_or_default();
+        if spec.is_empty() {
+            return crate::die("brain set needs a specification");
+        }
+        config::set_brain(&conn, &spec)?;
+        println!("brain = {}", spec);
+        return Ok(0);
+    }
+    if o.positional.first().map(|s| s.as_str()) == Some("test") {
+        let spec = config::brain_spec(&conn);
+        let b = crate::brain::from_spec(&spec)?;
+        let step = b.step(
+            "Answer with one JSON object: {\"thought\":\"...\",\"tool\":\"finish\",\"args\":{\"text\":\"...\"}}",
+            &[crate::brain::Msg::user("Reply with the single word ok.")],
+            &[],
+        )?;
+        println!("brain: {}", b.name());
+        println!("tool:  {}", step.tool);
+        println!("args:  {}", step.args);
+        return Ok(0);
+    }
+    println!("{}", config::brain_spec(&conn));
+    Ok(0)
+}
+
+fn cmd_ask(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["thread"]);
+    let text = rest(&o.positional);
+    if text.is_empty() {
+        return crate::die("ask needs text");
+    }
+    let thread = o.get("thread").unwrap_or("cli:main").to_string();
+    let mut conn = open()?;
+    let r = kernel::receive(
+        &mut conn,
+        "cli",
+        &thread,
+        "person",
+        &text,
+        &util::now(),
+        json!({}),
+    )?;
+    if r.duplicate {
+        println!("duplicate trigger {}", r.id);
+        return Ok(0);
+    }
+    if let Some(eval) = &r.eval {
+        println!("queued for assessment: {}", eval);
+        loops::drain(&mut conn, 8, true)?;
+        return Ok(0);
+    }
+    let ticket = match &r.decision {
+        Some(t) => t.clone(),
+        None => {
+            println!("no ticket: the trigger was not a request");
+            return Ok(0);
+        }
+    };
+    println!("ticket {}", kernel::short_ticket(&ticket));
+    loops::drain(&mut conn, 32, true)?;
+    let replies: Vec<(String, String)> = {
+        let mut st =
+            conn.prepare("SELECT purpose, text FROM reply WHERE ticket=?1 ORDER BY rowid")?;
+        let rows = st.query_map([&ticket], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (purpose, text) in replies {
+        println!("[{}] {}", purpose, text);
+    }
+    let t = kernel::ticket(&conn, &ticket)?;
+    println!("stage: {}", t.stage);
+    Ok(0)
+}
+
+fn cmd_trigger(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["source", "thread", "actor"]);
+    let text = rest(&o.positional);
+    if text.is_empty() {
+        return crate::die("trigger needs text");
+    }
+    let source = o.get("source").unwrap_or("cli").to_string();
+    let thread = o.get("thread").unwrap_or("cli:main").to_string();
+    let actor = o.get("actor").unwrap_or("person").to_string();
+    let mut conn = open()?;
+    let r = kernel::receive(
+        &mut conn,
+        &source,
+        &thread,
+        &actor,
+        &text,
+        &util::now(),
+        json!({}),
+    )?;
+    println!(
+        "trigger {} · duplicated={} · fanned={} · eval={:?} · ticket={:?}",
+        r.id,
+        r.duplicate,
+        r.fanned.len(),
+        r.eval,
+        r.decision
+    );
+    Ok(0)
+}
+
+fn cmd_poll(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["file", "url", "thread"]);
+    let thread = o.get("thread").unwrap_or("poll").to_string();
+    let mut conn = open()?;
+    let got = if let Some(path) = o.get("file") {
+        sources::poll_file(&mut conn, path, &thread)?
+    } else if let Some(url) = o.get("url") {
+        sources::poll_http(&mut conn, url, &thread)?
+    } else {
+        return crate::die("poll needs --file PATH or --url URL");
+    };
+    println!("{} trigger(s)", got.len());
+    for r in got {
+        println!("  {} · ticket={:?} eval={:?}", r.id, r.decision, r.eval);
+    }
+    Ok(0)
+}
+
+fn cmd_tickets() -> R<i32> {
+    let conn = open()?;
+    let tickets = kernel::open_tickets(&conn)?;
+    if tickets.is_empty() {
+        println!("no open tickets");
+        return Ok(0);
+    }
+    for t in tickets {
+        println!(
+            "{}  {:<12} {:<14} {}",
+            kernel::short_ticket(&t.id),
+            t.stage,
+            t.state,
+            t.title
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_status() -> R<i32> {
+    let conn = open()?;
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+    let (due, running, failed) = crate::effects::counts(&conn)?;
+    println!("home:      {}", config::home().display());
+    println!("brain:     {}", config::brain_spec(&conn));
+    println!("triggers:  {}", count("SELECT COUNT(*) FROM trigger"));
+    println!(
+        "tickets:   {} open / {} ended",
+        count("SELECT COUNT(*) FROM ticket WHERE state='open'"),
+        count("SELECT COUNT(*) FROM ticket WHERE state='ended'")
+    );
+    println!("reports:   {}", count("SELECT COUNT(*) FROM report"));
+    println!("memories:  {}", count("SELECT COUNT(*) FROM memory"));
+    println!("effects:   {due} due / {running} running / {failed} failed");
+    let problems = store::problems(&conn)?;
+    if problems.is_empty() {
+        println!("problems:  none");
+    } else {
+        println!("problems:");
+        for (code, r, text, at) in problems {
+            println!("  {} {} ({}) {}", code, r, at, util::clip(&text, 160));
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_serve(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &["http"]);
+    let mut conn = open()?;
+    if let Some(addr) = o.get("http") {
+        // The HTTP door needs the store open for its own threads.
+        drop(conn);
+        server::serve(addr)?;
+        return Ok(0);
+    }
+    loops::serve(&mut conn)?;
+    Ok(0)
+}
+
+fn cmd_doctor(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &[]);
+    let conn = open()?;
+    let report = doctor::run(&conn)?;
+    print!("{}", report.render());
+    let ok = if o.has("strict") {
+        report.strict_ok()
+    } else {
+        report.ok()
+    };
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn cmd_eval(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &[]);
+    let name = o
+        .positional
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "all".to_string());
+    let outcomes = if name == "all" {
+        evals::all()
+    } else {
+        let mut v = vec![evals::run_named(&name)];
+        // A named gate is not a clean bill of health: the doctor runs too.
+        if name != "doctor" {
+            v.push(evals::run_named("doctor"));
+        }
+        v
+    };
+    let mut ok = true;
+    for out in &outcomes {
+        let mark = if out.skipped {
+            "skip"
+        } else if out.ok {
+            "ok  "
+        } else {
+            "FAIL"
+        };
+        println!(
+            "{}  {:<12} {}",
+            mark,
+            out.name,
+            util::clip(&out.detail, 200)
+        );
+        if !out.ok {
+            ok = false;
+        }
+    }
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn cmd_aar() -> R<i32> {
+    let conn = open()?;
+    let (text, lessons) = crate::aar::write(&conn)?;
+    print!("{}", text);
+    println!(
+        "\nwrote AAR.md; {} lesson(s) appended to LESSONS.md",
+        lessons
+    );
+    Ok(0)
+}
+
+fn cmd_handoff(args: &[String]) -> R<i32> {
+    let o = parse_opts(args, &[]);
+    let root = std::env::current_dir()?;
+    if o.has("check") {
+        let c = crate::handoff::check(&root);
+        if c.ok {
+            println!("handoff: fresh");
+            return Ok(0);
+        }
+        for r in &c.reasons {
+            eprintln!("handoff: {}", r);
+        }
+        return Ok(1);
+    }
+    let (text, path) = crate::handoff::write(&root)?;
+    println!(
+        "handoff: wrote {} ({} lines)",
+        path.display(),
+        text.lines().count()
+    );
+    Ok(0)
+}

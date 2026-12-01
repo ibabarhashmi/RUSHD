@@ -1,0 +1,588 @@
+//! The loops: worker, effect handlers, passes, watchdog, serve.
+
+use crate::brain::{self, Msg};
+use crate::config::{self, Settings};
+use crate::effects::{self, Effect};
+use crate::kernel;
+use crate::memory;
+use crate::prompts;
+use crate::store::{self, R};
+use crate::tools::{self, Ctx};
+use crate::util;
+use rusqlite::Connection;
+use serde_json::json;
+use std::time::Duration;
+
+// ---------------------------------------------------------------- worker
+
+/// One assignment: a fresh context, the ticket's directory, a bounded tool
+/// loop, and exactly one report at the end.
+pub fn run_worker(
+    conn: &mut Connection,
+    ticket: &str,
+    assignment: &str,
+    brain_spec: &str,
+) -> R<()> {
+    let t = kernel::ticket(conn, ticket)?;
+    let settings = Settings::load(conn);
+    let dir = std::path::PathBuf::from(&t.dir);
+    std::fs::create_dir_all(&dir)?;
+    crate::store::restrict(&dir);
+    kernel::start_assignment(conn, assignment)?;
+    kernel::set_assignment_pid(conn, assignment, std::process::id() as i64)?;
+
+    let session = format!("wrk_{}", kernel::short_ticket(ticket));
+    conn.execute(
+        "INSERT OR IGNORE INTO session(id,role,ticket,model,created_at) VALUES(?1,'worker',?2,?3,?4)",
+        rusqlite::params![session, ticket, brain_spec, util::now()],
+    )?;
+
+    let system = prompts::worker_system(conn, ticket)?;
+    let inputs = kernel::unread_inputs(conn, ticket)?;
+    let mut msgs: Vec<Msg> = Vec::new();
+    msgs.push(Msg::user(prompts::worker_brief(conn, ticket, &inputs)?));
+    let input_ids: Vec<String> = inputs.iter().map(|(id, _, _)| id.clone()).collect();
+
+    let specs = tools::specs();
+    let scope = t.scope.clone();
+    let brain = brain::from_spec(brain_spec)?;
+
+    let mut turns = 0usize;
+    let mut finished = false;
+    let mut cancelled = false;
+    while turns < settings.max_turns {
+        turns += 1;
+        // The person may have withdrawn the mandate while we worked.  A
+        // cancelled ticket gets no more tools and no report.
+        if kernel::ticket(conn, ticket)?.state != "open" {
+            cancelled = true;
+            break;
+        }
+        // The heartbeat says "alive": it is refreshed before and after the
+        // brain call, so a slow model is not mistaken for a dead worker.
+        kernel::heartbeat(conn, assignment)?;
+        let step = match brain.step(&system, &msgs, &specs) {
+            Ok(s) => s,
+            Err(e) => {
+                // A provider failure is not the worker's fault: report it as a
+                // failed turn so the watchdog can decide to retry.
+                kernel::report(
+                    conn,
+                    ticket,
+                    assignment,
+                    "failed",
+                    &format!("brain error: {}", e),
+                    None,
+                )?;
+                return Ok(());
+            }
+        };
+        kernel::heartbeat(conn, assignment)?;
+        let call = json!({"tool": step.tool, "args": step.args, "thought": step.thought});
+        conn.execute(
+            "INSERT INTO message(session,role,content,at) VALUES(?1,'assistant',?2,?3)",
+            rusqlite::params![session, call.to_string(), util::now()],
+        )?;
+        if step.tool == "finish" {
+            let (kind, text, question) = tools::finish_args(&step.args);
+            kernel::report(conn, ticket, assignment, &kind, &text, question.as_deref())?;
+            finished = true;
+            break;
+        }
+        // The ticket may have been stopped while the model was thinking.
+        if kernel::ticket(conn, ticket)?.state != "open" {
+            cancelled = true;
+            break;
+        }
+        let observation = {
+            let ctx = Ctx {
+                conn: &*conn,
+                ticket: ticket.to_string(),
+                dir: dir.clone(),
+                scope: scope.clone(),
+                settings: settings.clone(),
+            };
+            tools::run(&ctx, &step.tool, &step.args)
+        };
+        let observation = match observation {
+            Ok(out) => out,
+            Err(e) => format!("error: {}", e),
+        };
+        let spilled = prompts::inline_or_spill(conn, &settings, &observation)?;
+        conn.execute(
+            "INSERT INTO message(session,role,content,at) VALUES(?1,'tool',?2,?3)",
+            rusqlite::params![session, spilled, util::now()],
+        )?;
+        msgs.push(Msg::assistant(call.to_string()));
+        msgs.push(Msg::tool(spilled));
+        kernel::mark_inputs_read(conn, &input_ids)?;
+        kernel::heartbeat(conn, assignment)?;
+    }
+    if !finished && !cancelled {
+        kernel::report(
+            conn,
+            ticket,
+            assignment,
+            "failed",
+            &format!("turn budget exhausted after {} turns; no finish", turns),
+            Some("Should this continue with a bigger budget, or stop?"),
+        )?;
+    }
+    conn.execute(
+        "UPDATE session SET turns=turns+?2 WHERE id=?1",
+        rusqlite::params![session, turns as i64],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- handlers
+
+pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
+    match e.kind.as_str() {
+        "launch" => {
+            let ticket = e.payload["ticket"].as_str().unwrap_or("").to_string();
+            let assignment = e.payload["assignment"].as_str().unwrap_or("").to_string();
+            if ticket.is_empty() || assignment.is_empty() {
+                return crate::die("launch effect without ticket/assignment");
+            }
+            let settings = Settings::load(conn);
+            // A duplicate launch for an assignment that is already being worked
+            // must not run the work twice.
+            if kernel::assignment_state(conn, &assignment).as_deref() == Some("running")
+                && kernel::assignment_age(conn, &assignment)? < settings.stuck_secs
+            {
+                return Ok(());
+            }
+            // An assignment that was closed (the ticket was stopped, or the
+            // assignment was replaced) must not be revived.
+            if kernel::assignment_state(conn, &assignment).as_deref() != Some("pending") {
+                return Ok(());
+            }
+            let running: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM assignment WHERE state='running'",
+                [],
+                |r| r.get(0),
+            )?;
+            if running >= settings.max_workers as i64 && !inline_launch {
+                effects::defer(conn, e.id, 2)?;
+                return Ok(());
+            }
+            if inline_launch {
+                let spec = config::brain_spec(conn);
+                run_worker(conn, &ticket, &assignment, &spec)?;
+            } else {
+                // Mark it running before the thread starts, so the watchdog and
+                // the slot count see it.
+                kernel::start_assignment(conn, &assignment)?;
+                let spec = config::brain_spec(conn);
+                let ticket2 = ticket.clone();
+                let assignment2 = assignment.clone();
+                std::thread::spawn(move || match store::open_default() {
+                    Ok(mut c) => {
+                        if let Err(err) = run_worker(&mut c, &ticket2, &assignment2, &spec) {
+                            let _ = kernel::report(
+                                &mut c,
+                                &ticket2,
+                                &assignment2,
+                                "failed",
+                                &format!("worker crashed: {}", err),
+                                None,
+                            );
+                        }
+                    }
+                    Err(err) => eprintln!("rushd: worker could not open the store: {}", err),
+                });
+            }
+        }
+        "reply" => {
+            let id = e.payload["reply"].as_str().unwrap_or("");
+            if id.is_empty() {
+                return Ok(());
+            }
+            let row: Option<(String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT COALESCE(ticket,''), purpose, channel, text, state FROM reply WHERE id=?1",
+                    rusqlite::params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .ok();
+            let Some((ticket, purpose, channel, text, state)) = row else {
+                return Ok(());
+            };
+            if state == "sent" {
+                // Already delivered: a reply is sent once.
+                return Ok(());
+            }
+            let settings = Settings::load(conn);
+            let text = prompts::cap_reply(&text, settings.reply_words);
+            let text = cap_bytes(&text, REPLY_CAP_BYTES);
+            let line = format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                util::now(),
+                id,
+                purpose,
+                channel,
+                ticket,
+                one_field(&text),
+            );
+            let path = config::home().join("outbox.log");
+            // The reply id is in the line, so a crash between the write and
+            // the mark cannot deliver the same reply twice.
+            if !outbox_has(&path, id)? {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)?;
+                crate::store::restrict(&path);
+                f.write_all(line.as_bytes())?;
+                f.flush()?;
+            }
+            kernel::mark_reply_sent(conn, id)?;
+        }
+        "assess" => {
+            let eval = e.payload["eval"].as_str().unwrap_or("");
+            if eval.is_empty() {
+                return Ok(());
+            }
+            let spec = config::brain_spec(conn);
+            let b = brain::from_spec(&spec)?;
+            let prompt = prompts::assessment_prompt(conn, eval)?;
+            let step = b.step(
+                "You are Rushd's assessor. One JSON object.",
+                &[Msg::user(prompt)],
+                &[],
+            )?;
+            let outcome = step
+                .args
+                .get("outcome")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ignore");
+            let scope = step.args.get("scope").and_then(|v| v.as_str());
+            let reason = step
+                .args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("assessed");
+            kernel::decide(conn, eval, outcome, scope, reason)?;
+        }
+        "compress" => {
+            let scope = e.payload["scope"].as_str().unwrap_or("global").to_string();
+            compress(conn, &scope, 4)?;
+        }
+        "watch" => {
+            // Runtime watch: the light checks only.  The startup repairs
+            // would close assignments that are still running.
+            watchdog_light(conn)?;
+        }
+        other => return crate::die(format!("unknown effect kind: {}", other)),
+    }
+    Ok(())
+}
+
+/// Compress up to `max` pending blocks.  The model writes the summary; the
+/// kernel only asks and stores.  Without a real brain, a deterministic fallback
+/// keeps the tree complete so `wake` never blocks.
+pub fn compress(conn: &mut Connection, scope: &str, max: usize) -> R<usize> {
+    let spec = config::brain_spec(conn);
+    let b = brain::from_spec(&spec)?;
+    let real = b.name() != "mock";
+    let mut done = 0;
+    for _ in 0..max {
+        let Some(prompt) = memory::next_nap(conn, scope)? else {
+            break;
+        };
+        let line = if real {
+            let step = b.step(
+                "You compress memories. One JSON object.",
+                &[Msg::user(prompt.clone())],
+                &[],
+            )?;
+            step.args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            fallback_summary(&prompt)
+        };
+        let line: String = line
+            .trim()
+            .chars()
+            .take(memory::max_entry_chars())
+            .collect();
+        if line.is_empty() {
+            break;
+        }
+        // The prompt names the block; take it from there so a model answer can
+        // never pick a different one.
+        let Some(block) = block_from_prompt(&prompt) else {
+            break;
+        };
+        if memory::block_put(conn, scope, block.0, block.1, &line)? {
+            done += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+fn block_from_prompt(prompt: &str) -> Option<(i64, i64)> {
+    let line = prompt.lines().next()?;
+    let start = line.find('#')?;
+    let rest = &line[start + 1..];
+    let end = rest.find(' ')?;
+    memory::parse_block(&rest[..end]).ok()
+}
+
+fn fallback_summary(prompt: &str) -> String {
+    // Deterministic stand-in: the first informative line of the block.  Real
+    // summaries need a real brain; this keeps the invariant (a complete tree)
+    // without pretending to be one.
+    let mut parts: Vec<String> = Vec::new();
+    for line in prompt.lines().skip(1) {
+        let line = line.trim();
+        if line.starts_with('#') {
+            parts.push(line.to_string());
+        }
+        if parts.join(" | ").len() > 200 {
+            break;
+        }
+    }
+    util::clip(&parts.join(" | "), 240)
+}
+
+// ---------------------------------------------------------------- passes
+
+/// Run the due effects once, oldest first.  Effects can create effects (a
+/// worker report queues a reply, a note queues a compression), so the drain
+/// repeats until the queue stops producing work.  Returns how many ran.
+pub fn drain(conn: &mut Connection, max: usize, inline_launch: bool) -> R<usize> {
+    let mut ran = 0;
+    for _ in 0..16 {
+        let due = effects::due(conn, max)?;
+        if due.is_empty() {
+            break;
+        }
+        for e in due {
+            // Another drainer may have taken this row between the read and
+            // the claim; only the winner executes it.
+            if !effects::claim(conn, e.id)? {
+                continue;
+            }
+            match handle(conn, &e, inline_launch) {
+                Ok(()) => {
+                    effects::complete(conn, e.id)?;
+                    ran += 1;
+                }
+                Err(err) => {
+                    let transient = is_transient(&err);
+                    effects::fail(conn, e.id, &err.to_string(), transient)?;
+                    if !transient {
+                        store::problem(
+                            conn,
+                            "effect",
+                            &format!("{}:{}", e.kind, e.key),
+                            &err.to_string(),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ran)
+}
+
+fn is_transient(err: &crate::Error) -> bool {
+    let s = err.to_string().to_lowercase();
+    s.contains("brain error")
+        || s.contains("not runnable")
+        || s.contains("timed out")
+        || s.contains("connection")
+        || s.contains("429")
+        || s.contains("500")
+        || s.contains("503")
+        // A locked database is contention, not a broken effect: it must be
+        // retried, not written off.
+        || s.contains("database is locked")
+        || s.contains("database table is locked")
+        || s.contains("sqlite_busy")
+        || s.contains("busy")
+}
+
+/// How many bytes one reply line may carry.
+pub const REPLY_CAP_BYTES: usize = 8_000;
+
+/// Keep one field on one line: a tab would break the outbox format.
+fn one_field(text: &str) -> String {
+    text.replace(['\t', '\r', '\n'], " ")
+}
+
+/// Cap a reply by bytes, not only by words.
+fn cap_bytes(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let mut cut = cap;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &text[..cut])
+}
+
+/// Has this reply already been written to the outbox?
+fn outbox_has(path: &std::path::Path, id: &str) -> R<bool> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(false);
+    };
+    Ok(text.lines().any(|l| l.split('\t').nth(1) == Some(id)))
+}
+
+/// One pass: start queued evals, run due effects, then a light watchdog.
+pub fn pass(conn: &mut Connection, inline_launch: bool) -> R<(usize, usize)> {
+    let started = kernel::evaluate_due(conn)?;
+    let ran = drain(conn, 16, inline_launch)?;
+    watchdog_light(conn)?;
+    Ok((started, ran))
+}
+
+pub fn serve(conn: &mut Connection) -> R<()> {
+    watchdog_startup(conn)?;
+    let _token = crate::server::ensure_token()?;
+    eprintln!(
+        "rushd: token in {} (header `x-rushd-token`)",
+        crate::server::token_path().display()
+    );
+    loop {
+        let settings = Settings::load(conn);
+        if let Err(e) = pass(conn, false) {
+            store::problem(conn, "pass", "runtime", &e.to_string())?;
+        }
+        std::thread::sleep(Duration::from_secs(settings.pass_secs));
+    }
+}
+
+// ---------------------------------------------------------------- watchdog
+
+/// Claim the store for this process.  A second live instance must not
+/// requeue the first instance's running effects: that would run the work
+/// twice.
+pub fn claim_instance(conn: &Connection) -> R<bool> {
+    let holder: Option<i64> = store::kv_get(conn, "instance.pid").and_then(|v| v.as_i64());
+    let me = std::process::id() as i64;
+    if let Some(pid) = holder {
+        if pid != me && util::pid_alive(pid) {
+            return Ok(false);
+        }
+    }
+    store::kv_set(conn, "instance.pid", &json!(me))?;
+    Ok(true)
+}
+
+/// Startup repairs: nothing that was running when the host died is silently
+/// lost.
+///
+/// This runs at process start only.  When another live instance holds the
+/// store, the repairs are skipped: its work is not dead.
+pub fn watchdog_startup(conn: &mut Connection) -> R<Vec<String>> {
+    let mut actions = Vec::new();
+    if !claim_instance(conn)? {
+        actions.push("another instance holds the store; startup repairs skipped".to_string());
+        return Ok(actions);
+    }
+    let n = effects::requeue_running(conn)?;
+    if n > 0 {
+        actions.push(format!("requeued {} interrupted effects", n));
+    }
+    let running = kernel::running_assignments(conn)?;
+    for (assignment, ticket, _pid, _) in running {
+        // The host died while this assignment ran: the work is interrupted,
+        // not finished.  Give the ticket a fresh assignment and queue it.
+        conn.execute(
+            "UPDATE assignment SET state='ended', ended_at=?2 WHERE id=?1",
+            rusqlite::params![assignment, util::now()],
+        )?;
+        kernel::ensure_assignment(conn, &ticket)?;
+        actions.push(format!(
+            "resumed assignment for {}",
+            kernel::short_ticket(&ticket)
+        ));
+    }
+    // The store must not grow without bound: old tool output and transcripts
+    // are working memory, not the permanent log.
+    let (blobs, messages) = store::retention(conn, Settings::load(conn).retention_days)?;
+    if blobs + messages > 0 {
+        actions.push(format!(
+            "retention dropped {} blobs and {} old messages",
+            blobs, messages
+        ));
+    }
+    for a in &actions {
+        store::emit(conn, "watchdog.repair", None, json!({"action": a}))?;
+    }
+    Ok(actions)
+}
+
+/// Every pass: cheap checks only.  The expensive triage is `rushd doctor`.
+pub fn watchdog_light(conn: &mut Connection) -> R<()> {
+    let settings = Settings::load(conn);
+    // A running assignment that has gone quiet for too long is not making
+    // progress.  The heartbeat (the assignment's `started_at`, refreshed each
+    // turn) is the liveness signal: a worker thread shares the process id.
+    for (assignment, ticket, _pid, _started) in kernel::running_assignments(conn)? {
+        let age = kernel::assignment_age(conn, &assignment)?;
+        if age > settings.stuck_secs {
+            let why = format!("no sign of life for {}s", age);
+            kernel::report(
+                conn,
+                &ticket,
+                &assignment,
+                "failed",
+                &format!("watchdog: {} ({})", why, assignment),
+                Some("Should this be retried?"),
+            )?;
+            store::problem(conn, "stuck", &ticket, &why)?;
+            store::emit(conn, "watchdog.repair", Some(&ticket), json!({"why": why}))?;
+        }
+    }
+    // Compression backlog: keep the tree from falling behind the log.
+    let scopes: Vec<String> = {
+        let mut st = conn.prepare("SELECT DISTINCT scope FROM memory")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for scope in scopes {
+        let t = memory::len(conn, &scope)?;
+        let pending = memory::pending_count(conn, &scope, t)?;
+        if pending > 0 {
+            effects::enqueue(conn, "compress", &scope, json!({"scope": scope}), 0)?;
+        }
+    }
+    // Retention runs once a day: the store must not grow without bound, but
+    // the check itself must not cost a write on every pass.
+    let last: i64 = store::kv_get(conn, "retention.last")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if util::unix_now() - last > 86_400 {
+        let (blobs, messages) = store::retention(conn, settings.retention_days)?;
+        store::kv_set(conn, "retention.last", &json!(util::unix_now()))?;
+        if blobs + messages > 0 {
+            store::emit(
+                conn,
+                "watchdog.retention",
+                None,
+                json!({"blobs": blobs, "messages": messages}),
+            )?;
+        }
+    }
+    Ok(())
+}

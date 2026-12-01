@@ -1,0 +1,42 @@
+name: Feature request
+description: Propose a change to the closed v0.1 surface.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Rushd's v0.1 surface is intentionally closed. Proposals are strongest
+        when they fit an existing invariant or remove a real failure mode.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What fails, hurts, or is missing today? Describe the failure, not the feature.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The smallest change that fixes the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What did you reject, and why?
+  - type: textarea
+    id: cost
+    attributes:
+      label: Cost
+      description: New dependency, schema change, migration, or compatibility risk?
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I read `docs/001-architecture.md` and `docs/003-decisions.md`.
+          required: true
+        - label: This does not require a third dependency without a decision entry.
+          required: true
