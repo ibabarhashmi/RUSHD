@@ -510,11 +510,11 @@ fn cmd_eval(args: &[String]) -> R<i32> {
 
 fn cmd_aar() -> R<i32> {
     let conn = open()?;
-    let (text, lessons) = crate::aar::write(&conn)?;
+    let (text, s) = crate::aar::write(&conn)?;
     print!("{}", text);
     println!(
-        "\nwrote AAR.md; {} lesson(s) appended to LESSONS.md",
-        lessons
+        "\nwrote AAR.md; {} new lesson(s), {} already known, {} gauge(s) rendered",
+        s.new, s.repeated, s.gauges
     );
     Ok(0)
 }

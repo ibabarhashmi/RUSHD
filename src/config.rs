@@ -1,6 +1,6 @@
 //! Paths, settings and the brain specification.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const AGENT_NAME: &str = "rushd";
 
@@ -30,13 +30,20 @@ pub fn work_root() -> PathBuf {
 
 /// The memory scope a shell session belongs to.
 pub fn default_project() -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    project_scope(&cwd)
+}
+
+/// The memory scope a directory belongs to. The scope follows the directory,
+/// not the process, so a command run against another root does not write into
+/// the scope of wherever it was launched from.
+pub fn project_scope(root: &Path) -> String {
     if let Ok(v) = std::env::var("RUSHD_SCOPE") {
         if !v.is_empty() {
             return v;
         }
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut at = cwd.as_path();
+    let mut at = root;
     loop {
         if at.join(".git").exists() {
             return format!(
@@ -53,7 +60,7 @@ pub fn default_project() -> String {
     }
     format!(
         "project:{}",
-        cwd.file_name()
+        root.file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "root".into())
     )
