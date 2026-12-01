@@ -295,3 +295,54 @@ would fall back to the hosted endpoint and send the key to a host the
 operator never named. A key with a line break in it is refused too, because
 the key is written into a curl config file and a newline there would either
 break the file or smuggle another directive into it.
+
+## D14 — AAR lessons are counted by rising edge; gauges are not counted
+
+**Decision.** `rushd aar` gives every lesson a closed code and a stable
+identity, and counts it in the `kv` table under
+`lesson.<scope-length>:<scope>.<code>.<hash>`. A lesson is counted when it
+*appears*, not when it is observed: present and not yet active increments the
+count and marks it active; present and already active changes nothing; absent
+clears the active flag and keeps the count. Codes split in two.
+`stale-handoff`, `gate-red`, `ticket-backlog` and `todo-backlog` are episodes,
+because a condition can clear and return. `effect-retry`, `stuck-limit` and
+`turn-budget` are gauges, because they are cumulative counters that never
+clear; counting them would count `rushd aar` invocations, not recurrences.
+`gate-red` is keyed by the failing step, not by the failing line, because the
+detail changes every time and the step does not.
+
+A lesson that is no longer present is still reported, with its count and the
+day it was last seen. The durable memory line gets one entry on the first
+sighting, carrying the code so `rushd recall <code>` finds it. `LESSONS.md`
+gets one bullet per lesson, keyed by a stable marker and written only when
+that marker is not already in the file, so a lost file is rebuilt and a retry
+does not duplicate it.
+
+The scope follows the root the command was pointed at, not the directory it
+was launched from, and the scope length is part of the key so `project:a` can
+never reach the rows of `project:a.b`.
+
+**Why.** The point of the review is to notice what keeps coming back. Appending
+the same sentence every run produces a file nobody reads and a number that
+measures how often the command was run. A rising edge is the only observable
+that means "this happened again", and it needs one bit of state per lesson,
+which the existing `kv` table already holds.
+
+**Ordering.** The sample of the world, the counter update and the two file
+writes share one `BEGIN IMMEDIATE` transaction: the files are written before
+the commit, so a failed write rolls the count back and the next run retries;
+the marker check makes the write idempotent, so a crash between the write and
+the commit cannot lose a bullet and cannot duplicate one. The transaction also
+serialises the file writes, so two concurrent runs cannot append the same
+bullet twice.
+
+**Alternatives.** Append every lesson and dedupe by text at read time
+(rejected: the duplicate is the bug, and dedupe loses the count). A `lesson`
+table with attempts and verdicts (deferred: it needs a schema version, a
+doctor invariant and an exposure unit, none of which exist yet). Counting
+gauge codes (rejected: the number would equal the number of `aar` runs).
+
+**Cost.** The scope length in the key is a bit ugly in `kv`. A corrupt counter
+row fails the run instead of silently resetting to one. A lesson renamed in
+the code table starts a new counter; there is no migration path, because there
+are no counters in the wild yet.

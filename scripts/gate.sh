@@ -22,7 +22,9 @@ run() {
   if "$@" >>"$LOG" 2>&1; then
     echo "ok   $name"
   else
-    echo "FAIL $name"
+    # The failure goes in the log too: `rushd aar` reads it to know which step
+    # is red, and a step name is stable where its detail is not.
+    echo "FAIL $name" | tee -a "$LOG"
     tail -40 "$LOG"
     exit 1
   fi

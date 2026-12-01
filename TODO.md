@@ -23,6 +23,7 @@ features. A capability is only "done" when `make check` proves it.
 
 ## Open
 
+- [ ] Lesson stop rule: if fewer than 3 distinct lesson codes repeat within 60 days of counted lessons shipping, stop at counting rather than building the attempt/verdict loop
 - [ ] Read the handoff after every compaction: `./scripts/context.sh`, then `HANDOFF.md`
 - [ ] Windows support: the crate uses Unix process groups and Unix permission bits
 - [ ] `memory::pending` scans expected slots with `Vec::contains`; use a set so a large log stays linear
