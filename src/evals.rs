@@ -210,7 +210,7 @@ fn aar_gate() -> Outcome {
         std::fs::write(root.join("TODO.md"), backlog)?;
         std::fs::write(root.join("target/gate.log"), "FAIL  build\n")?;
 
-        let scope = config::default_project();
+        let scope = config::project_scope(&root);
         let (_, first) = crate::aar::write_at(&conn, &root)?;
         if first.new < 2 {
             return crate::die(format!("expected two new lessons, got {:?}", first));

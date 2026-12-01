@@ -35,11 +35,6 @@ pub struct Summary {
     pub gauges: usize,
 }
 
-pub fn collect(conn: &Connection) -> R<Aar> {
-    let root = std::env::current_dir()?;
-    collect_at(conn, &root)
-}
-
 pub fn collect_at(conn: &Connection, root: &Path) -> R<Aar> {
     let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let memories: i64 = {
@@ -66,7 +61,7 @@ pub fn collect_at(conn: &Connection, root: &Path) -> R<Aar> {
         problems: store::problems(conn)?,
         lessons: derive_lessons(conn, root)?,
         open_todo: open_todo(root),
-        gate_red: gate_red(root),
+        gate_red: gate_red(root).map(|(_, line)| line),
         handoff_ok: handoff_ok(root),
     })
 }
@@ -85,12 +80,13 @@ fn open_todo(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The last failed gate, if the log has one.
-fn gate_red(root: &Path) -> Option<String> {
+/// The last failed gate, if the log has one. The step name is the stable
+/// part; the detail changes every time the step fails.
+fn gate_red(root: &Path) -> Option<(String, String)> {
     let text = std::fs::read_to_string(root.join("target/gate.log")).ok()?;
-    text.lines()
-        .find(|l| l.starts_with("FAIL "))
-        .map(|l| l.to_string())
+    let line = text.lines().find(|l| l.starts_with("FAIL "))?;
+    let name = line.split_whitespace().nth(1).unwrap_or("gate").to_string();
+    Some((name, line.to_string()))
 }
 
 fn handoff_ok(root: &Path) -> Option<bool> {
@@ -163,15 +159,15 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
             ),
         ));
     }
-    if let Some(failed) = gate_red(root) {
-        // Keyed by the failing line: a different failure is a different lesson,
-        // not the same slot reused.
+    if let Some((name, line)) = gate_red(root) {
+        // Keyed by the failing step, not the whole line: the detail changes
+        // every time, the step does not.
         lessons.push(Lesson::episode_of(
             "gate-red",
-            &failed,
+            &name,
             format!(
                 "the last gate run was red ({}): fix it before new work.",
-                failed
+                line
             ),
         ));
     }
@@ -242,6 +238,16 @@ impl Lesson {
             text: text.into(),
         }
     }
+
+    /// A stable marker for the lesson. It keys the `LESSONS.md` write, so it
+    /// has to separate two lessons that share a code.
+    pub fn marker(&self) -> String {
+        if self.id == self.code {
+            self.code.to_string()
+        } else {
+            format!("{}#{:08x}", self.code, fnv1a(&self.id))
+        }
+    }
 }
 
 /// What a lesson looked like this run, after the counter was updated.
@@ -250,8 +256,11 @@ pub struct Recorded {
     pub code: &'static str,
     pub kind: Kind,
     pub text: String,
+    pub marker: String,
     pub count: Option<u64>,
-    pub new: bool,
+    /// The first time this lesson was ever seen, not the first time it came
+    /// back. A recurrence is a repeat, not a new lesson.
+    pub first: bool,
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -263,16 +272,31 @@ fn fnv1a(s: &str) -> u64 {
     h
 }
 
-fn key_for(prefix: &str, lesson: &Lesson) -> String {
-    format!("{}{}.{:016x}", prefix, lesson.code, fnv1a(&lesson.id))
+/// The kv prefix a scope owns. The scope length is part of the key, so
+/// `project:a` can never reach the rows of `project:a.b`.
+fn key_prefix(scope: &str) -> String {
+    format!("lesson.{}:{}", scope.chars().count(), scope)
+}
+
+fn key_for(scope: &str, lesson: &Lesson) -> String {
+    format!(
+        "{}.{}.{:016x}",
+        key_prefix(scope),
+        lesson.code,
+        fnv1a(&lesson.id)
+    )
 }
 
 /// The counter a lesson owns. `active` is what makes the count a recurrence
 /// rather than an invocation count.
 #[derive(Clone, Debug)]
 struct LessonState {
+    code: String,
+    text: String,
+    marker: String,
     count: u64,
     active: bool,
+    seen: bool,
     first: String,
     last: String,
 }
@@ -285,7 +309,16 @@ impl LessonState {
                 key, field
             ))
         };
+        let text = |field: &str| {
+            v.get(field)
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| bad(field))
+                .map(|s| s.to_string())
+        };
         Ok(LessonState {
+            code: text("code")?,
+            text: text("text")?,
+            marker: text("marker")?,
             count: v
                 .get("count")
                 .and_then(|x| x.as_u64())
@@ -294,23 +327,23 @@ impl LessonState {
                 .get("active")
                 .and_then(|x| x.as_bool())
                 .ok_or_else(|| bad("active"))?,
-            first: v
-                .get("first")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| bad("first"))?
-                .to_string(),
-            last: v
-                .get("last")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| bad("last"))?
-                .to_string(),
+            seen: v
+                .get("seen")
+                .and_then(|x| x.as_bool())
+                .ok_or_else(|| bad("seen"))?,
+            first: text("first")?,
+            last: text("last")?,
         })
     }
 
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
+            "code": self.code,
+            "text": self.text,
+            "marker": self.marker,
             "count": self.count,
             "active": self.active,
+            "seen": self.seen,
             "first": self.first,
             "last": self.last,
         })
@@ -333,7 +366,8 @@ fn memory_line(text: &str) -> String {
     format!("{}…", &line[..end])
 }
 
-fn stored_lessons(conn: &Connection, prefix: &str) -> R<Vec<(String, LessonState)>> {
+fn stored_lessons(conn: &Connection, scope: &str) -> R<Vec<(String, LessonState)>> {
+    let prefix = format!("{}.", key_prefix(scope));
     let keys: Vec<String> = {
         let mut st = conn.prepare("SELECT k FROM kv WHERE substr(k,1,length(?1))=?1 ORDER BY k")?;
         let rows = st.query_map(rusqlite::params![prefix], |r| r.get::<_, String>(0))?;
@@ -341,9 +375,9 @@ fn stored_lessons(conn: &Connection, prefix: &str) -> R<Vec<(String, LessonState
     };
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
-        if let Some(value) = store::kv_get_strict(conn, &key)? {
-            out.push((key.clone(), LessonState::parse(&key, &value)?));
-        }
+        let value = store::kv_get_strict(conn, &key)?
+            .ok_or_else(|| crate::Error::Msg(format!("lesson counter {} vanished", key)))?;
+        out.push((key.clone(), LessonState::parse(&key, &value)?));
     }
     Ok(out)
 }
@@ -357,18 +391,20 @@ pub fn record(conn: &Connection, scope: &str, lessons: &[Lesson]) -> R<Vec<Recor
     Ok(out)
 }
 
+/// The rising-edge rule, inside a transaction the caller owns.
+///
+/// Present and not active: the condition came back, so the count goes up.
+/// Present and active: nothing changed. Absent and active: the condition
+/// cleared, so the flag drops and the count survives.
 fn record_in(conn: &Connection, scope: &str, lessons: &[Lesson]) -> R<Vec<Recorded>> {
-    let prefix = format!("lesson.{}.", scope);
-    let mut stored = stored_lessons(conn, &prefix)?;
+    let mut stored = stored_lessons(conn, scope)?;
     let day = util::today();
     let present: Vec<(&Lesson, String)> = lessons
         .iter()
         .filter(|l| l.kind == Kind::Episode)
-        .map(|l| (l, key_for(&prefix, l)))
+        .map(|l| (l, key_for(scope, l)))
         .collect();
 
-    // A condition that is no longer present has cleared. Its count survives, so
-    // the same condition returning later is a recurrence.
     for (key, state) in stored.iter_mut() {
         if state.active && !present.iter().any(|(_, k)| k == key) {
             state.active = false;
@@ -378,39 +414,46 @@ fn record_in(conn: &Connection, scope: &str, lessons: &[Lesson]) -> R<Vec<Record
 
     let mut counted: Vec<(&str, u64, bool)> = Vec::with_capacity(present.len());
     for (lesson, key) in &present {
-        let (count, new) = match stored.iter().position(|(k, _)| k == key) {
+        let index = stored.iter().position(|(k, _)| k == key);
+        let (count, first) = match index {
             Some(i) => {
-                if stored[i].1.active {
-                    (stored[i].1.count, false)
-                } else {
-                    stored[i].1.count += 1;
-                    stored[i].1.active = true;
-                    stored[i].1.last = day.clone();
-                    let state = stored[i].1.clone();
-                    store::kv_set(conn, key, &state.to_json())?;
-                    (state.count, true)
+                let state = &mut stored[i].1;
+                let first = !state.seen;
+                if first {
+                    state.seen = true;
+                    state.count = 1;
+                    state.first = day.clone();
+                } else if !state.active {
+                    state.count += 1;
                 }
+                state.active = true;
+                state.last = day.clone();
+                state.text = lesson.text.clone();
+                let state = state.clone();
+                store::kv_set(conn, key, &state.to_json())?;
+                (state.count, first)
             }
             None => {
                 let state = LessonState {
+                    code: lesson.code.to_string(),
+                    text: lesson.text.clone(),
+                    marker: lesson.marker(),
                     count: 1,
                     active: true,
+                    seen: true,
                     first: day.clone(),
                     last: day.clone(),
                 };
                 store::kv_set(conn, key, &state.to_json())?;
-                stored.push((key.clone(), state));
-                (1, true)
+                stored.push((key.clone(), state.clone()));
+                (state.count, true)
             }
         };
-        if new && count == 1 {
-            // The first sighting only. A later repeat keeps `count == 1` until
-            // the condition clears, so `count` alone is not the test; `new`
-            // separates the first sighting from a re-observation.
+        if first {
             let line = memory_line(&format!("[{}] {}", lesson.code, lesson.text));
             memory::append(conn, scope, &day, &line)?;
         }
-        counted.push((key.as_str(), count, new));
+        counted.push((key.as_str(), count, first));
     }
 
     let mut out = Vec::with_capacity(lessons.len());
@@ -421,18 +464,20 @@ fn record_in(conn: &Connection, scope: &str, lessons: &[Lesson]) -> R<Vec<Record
                 code: lesson.code,
                 kind: Kind::Gauge,
                 text: lesson.text.clone(),
+                marker: lesson.marker(),
                 count: None,
-                new: false,
+                first: false,
             }),
             Kind::Episode => {
-                let (_, count, new) = counted[next];
+                let (_, count, first) = counted[next];
                 next += 1;
                 out.push(Recorded {
                     code: lesson.code,
                     kind: Kind::Episode,
                     text: lesson.text.clone(),
+                    marker: lesson.marker(),
                     count: Some(count),
-                    new,
+                    first,
                 });
             }
         }
@@ -440,7 +485,7 @@ fn record_in(conn: &Connection, scope: &str, lessons: &[Lesson]) -> R<Vec<Record
     Ok(out)
 }
 
-pub fn render(a: &Aar, recorded: &[Recorded]) -> String {
+fn render(a: &Aar, recorded: &[Recorded], stored: &[(String, LessonState)]) -> String {
     let mut out = String::new();
     out.push_str(&format!("# After Action Review — {}\n\n", a.at));
     out.push_str("## 1. What was supposed to happen?\n\n");
@@ -492,17 +537,50 @@ pub fn render(a: &Aar, recorded: &[Recorded]) -> String {
         out.push_str("Divergence is in the effect layer or the problem log above; the domain\n");
         out.push_str("states (ticket, report, decision) stayed consistent.\n\n");
     }
-    out.push_str("## 4. What changes?\n\n");
-    if recorded.is_empty() {
-        out.push_str("- Nothing. Do not invent work to look busy.\n");
+    let carried: Vec<&LessonState> = stored
+        .iter()
+        .map(|(_, s)| s)
+        .filter(|s| !s.active)
+        .collect();
+    out.push_str(
+        "## 4. What changes?
+
+",
+    );
+    if recorded.is_empty() && carried.is_empty() {
+        out.push_str(
+            "- Nothing. Do not invent work to look busy.
+",
+        );
     } else {
         for r in recorded {
             match (r.kind, r.count) {
-                (Kind::Episode, Some(n)) => {
-                    out.push_str(&format!("- `{}` ×{}: {}\n", r.code, n, r.text))
-                }
-                _ => out.push_str(&format!("- `{}` — gauge: {}\n", r.code, r.text)),
+                (Kind::Episode, Some(n)) => out.push_str(&format!(
+                    "- `{}` ×{}: {}
+",
+                    r.code, n, r.text
+                )),
+                _ => out.push_str(&format!(
+                    "- `{}` — gauge: {}
+",
+                    r.code, r.text
+                )),
             }
+        }
+    }
+    if !carried.is_empty() {
+        out.push_str(
+            "
+### Known but not present now
+
+",
+        );
+        for s in &carried {
+            out.push_str(&format!(
+                "- `{}` ×{} (last seen {}): {}
+",
+                s.code, s.count, s.last, s.text
+            ));
         }
     }
     out
@@ -514,44 +592,59 @@ pub fn write(conn: &Connection) -> R<(String, Summary)> {
     write_at(conn, &root)
 }
 
-/// Write the report, count its lessons, and record the new ones in memory so
-/// the next wake recalls them.
-///
-/// Record first, then render, then write files. The reverse order leaves a
-/// bullet behind when the record fails, and the next run counts one again.
+/// Write the report for a root. The scope follows the root, so a command run
+/// against another tree does not write into the scope it was launched from.
 pub fn write_at(conn: &Connection, root: &Path) -> R<(String, Summary)> {
-    let scope = crate::config::default_project();
+    let scope = crate::config::project_scope(root);
     write_at_scope(conn, root, &scope)
 }
 
 fn write_at_scope(conn: &Connection, root: &Path, scope: &str) -> R<(String, Summary)> {
-    let a = collect_at(conn, root)?;
-    let recorded = record(conn, scope, &a.lessons)?;
-    let text = render(&a, &recorded);
-    std::fs::write(root.join("AAR.md"), &text)?;
+    // The sample and the count share one transaction: two concurrent runs must
+    // not read the world at different moments and disagree about what recurred.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let a = collect_at(&tx, root)?;
+    let recorded = record_in(&tx, scope, &a.lessons)?;
+    let stored = stored_lessons(&tx, scope)?;
+    let text = render(&a, &recorded, &stored);
 
-    // "New" is a first sighting, not a rising edge: a condition that clears
-    // and returns is a repeat, and that is what the operator needs to see.
-    let is_new = |r: &Recorded| r.new && r.count == Some(1);
     let summary = Summary {
-        new: recorded.iter().filter(|r| is_new(r)).count(),
+        new: recorded.iter().filter(|r| r.first).count(),
         repeated: recorded
             .iter()
-            .filter(|r| r.count.is_some() && !is_new(r))
+            .filter(|r| r.count.is_some() && !r.first)
             .count(),
         gauges: recorded.iter().filter(|r| r.kind == Kind::Gauge).count(),
     };
 
-    if summary.new > 0 {
+    // The files are written before the commit and keyed by a stable marker, so
+    // a crash between the write and the commit cannot lose a bullet and a
+    // retry cannot duplicate one.
+    let lessons_path = root.join("LESSONS.md");
+    let existing = std::fs::read_to_string(&lessons_path).unwrap_or_default();
+    let mut bullets: Vec<&LessonState> = Vec::new();
+    for (_, state) in &stored {
+        if !existing.contains(&format!("[{}]", state.marker)) {
+            bullets.push(state);
+        }
+    }
+    if !bullets.is_empty() {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(root.join("LESSONS.md"))?;
-        writeln!(f, "\n## {} — aar", a.at)?;
-        for r in recorded.iter().filter(|r| r.new) {
-            writeln!(f, "- [{}] {}", r.code, util::one_line(&r.text))?;
+            .open(&lessons_path)?;
+        writeln!(
+            f,
+            "
+## {} — aar",
+            a.at
+        )?;
+        for state in &bullets {
+            writeln!(f, "- [{}] {}", state.marker, util::one_line(&state.text))?;
         }
     }
+    std::fs::write(root.join("AAR.md"), &text)?;
+    tx.commit()?;
     Ok((text, summary))
 }
 
@@ -596,7 +689,10 @@ mod tests {
 
         let first = record(&s.conn, scope, std::slice::from_ref(&lesson)).expect("record");
         assert_eq!(first[0].count, Some(1), "first sighting");
-        assert!(first[0].new, "the first sighting is a rising edge");
+        assert!(
+            first[0].first,
+            "the first sighting is the first time it was seen"
+        );
 
         // The condition clears, then returns.
         let quiet = record(&s.conn, scope, &[]).expect("record");
@@ -627,7 +723,7 @@ mod tests {
             Some(1),
             "the same condition seen again is not a recurrence"
         );
-        assert!(!last[0].new, "only a rising edge is new");
+        assert!(!last[0].first, "a re-observation is not a first sighting");
     }
 
     #[test]
@@ -639,7 +735,7 @@ mod tests {
         for _ in 0..3 {
             let r = record(&s.conn, scope, std::slice::from_ref(&lesson)).expect("record");
             assert_eq!(r[0].count, None, "a gauge has no recurrence count");
-            assert!(!r[0].new, "a gauge never rises");
+            assert!(!r[0].first, "a gauge is never a first sighting");
         }
         assert_eq!(
             memory::len(&s.conn, scope).expect("len"),
@@ -690,7 +786,7 @@ mod tests {
         let s = Store::new();
         let scope = "project:test";
         let lesson = Lesson::episode("gate-red", "the last gate run was red");
-        let key = key_for(&format!("lesson.{}.", scope), &lesson);
+        let key = key_for(scope, &lesson);
         s.conn
             .execute(
                 "INSERT INTO kv(k,v) VALUES(?1,?2)",
@@ -787,6 +883,241 @@ mod tests {
             "one bullet per lesson, not per run"
         );
         assert!(root.join("AAR.md").exists(), "the report lands in the root");
+    }
+
+    #[test]
+    fn a_cleared_lesson_is_still_reported() {
+        let s = Store::new();
+        let scope = "project:test";
+        let root = s.dir.join("repo");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(
+            root.join("TODO.md"),
+            "- [ ] one\n- [ ] two\n- [ ] three\n- [ ] four\n- [ ] five\n- [ ] six\n",
+        )
+        .expect("todo");
+
+        write_at_scope(&s.conn, &root, scope).expect("first run");
+        std::fs::write(root.join("TODO.md"), "# TODO\n").expect("clear");
+        let (aar, _) = write_at_scope(&s.conn, &root, scope).expect("cleared run");
+
+        assert!(
+            aar.contains("Known but not present now"),
+            "a lesson that is gone is still a lesson:\n{}",
+            aar
+        );
+        assert!(
+            aar.contains("`todo-backlog` ×1 (last seen "),
+            "the count and the day survive:\n{}",
+            aar
+        );
+    }
+
+    #[test]
+    fn a_missing_bullet_is_written_on_the_next_run() {
+        let s = Store::new();
+        let scope = "project:test";
+        let root = s.dir.join("repo");
+        std::fs::create_dir_all(&root).expect("root");
+
+        write_at_scope(&s.conn, &root, scope).expect("first run");
+        let lessons = std::fs::read_to_string(root.join("LESSONS.md")).expect("lessons");
+        assert!(lessons.contains("[stale-handoff]"), "{}", lessons);
+
+        // The file is lost. The counter still knows the lesson, so the next run
+        // must put the bullet back, and must not put it back twice.
+        std::fs::write(root.join("LESSONS.md"), "").expect("lose the file");
+        write_at_scope(&s.conn, &root, scope).expect("healing run");
+        let healed = std::fs::read_to_string(root.join("LESSONS.md")).expect("lessons");
+        assert!(healed.contains("[stale-handoff]"), "restored: {}", healed);
+        assert_eq!(
+            healed.matches("[stale-handoff]").count(),
+            1,
+            "and not duplicated: {}",
+            healed
+        );
+    }
+
+    #[test]
+    fn scopes_do_not_share_counters() {
+        let s = Store::new();
+        let lesson = Lesson::episode("todo-backlog", "6 items are open in TODO.md");
+
+        record(&s.conn, "project:a", std::slice::from_ref(&lesson)).expect("a");
+        record(&s.conn, "project:a.b", std::slice::from_ref(&lesson)).expect("a.b");
+
+        // Clearing one scope must not touch the rows of the other.
+        record(&s.conn, "project:a", &[]).expect("clear a");
+        let again = record(&s.conn, "project:a.b", std::slice::from_ref(&lesson)).expect("a.b");
+        assert_eq!(
+            again[0].count,
+            Some(1),
+            "the neighbouring scope's count was cleared by accident"
+        );
+    }
+
+    #[test]
+    fn the_scope_follows_the_root_not_the_cwd() {
+        let s = Store::new();
+        let root = s.dir.join("repo");
+        std::fs::create_dir_all(&root).expect("root");
+
+        write_at(&s.conn, &root).expect("write");
+
+        let scope = crate::config::project_scope(&root);
+        assert_ne!(
+            scope,
+            crate::config::default_project(),
+            "the root is not the working directory"
+        );
+        assert!(
+            memory::len(&s.conn, &scope).expect("len") >= 1,
+            "the lesson is in the root's scope"
+        );
+        assert_eq!(
+            memory::len(&s.conn, &crate::config::default_project()).expect("len"),
+            0,
+            "and not in the scope of the directory it was launched from"
+        );
+    }
+
+    #[test]
+    fn the_same_failing_step_is_one_lesson_and_another_step_is_another() {
+        let s = Store::new();
+        let scope = "project:test";
+        let root = s.dir.join("repo");
+        std::fs::create_dir_all(root.join("target")).expect("root");
+        let log = root.join("target/gate.log");
+
+        std::fs::write(
+            &log,
+            "FAIL  aar   expected two new lessons, got Summary { new: 2 }",
+        )
+        .expect("gate log");
+        let (_, first) = write_at_scope(&s.conn, &root, scope).expect("first run");
+        assert!(first.new >= 1, "the red gate is a lesson: {:?}", first);
+
+        // The gate goes green, so the lesson clears.
+        std::fs::remove_file(&log).expect("clear");
+        let (_, quiet) = write_at_scope(&s.conn, &root, scope).expect("quiet run");
+        assert_eq!(quiet.new, 0, "a cleared step is not a new lesson");
+
+        // The same step fails again with a different detail: same lesson.
+        std::fs::write(
+            &log,
+            "FAIL  aar   expected two new lessons, got Summary { new: 3 }",
+        )
+        .expect("gate log");
+        let (aar, back) = write_at_scope(&s.conn, &root, scope).expect("return run");
+        assert_eq!(back.new, 0, "the same step is not a new lesson");
+        assert!(
+            aar.contains("×2: the last gate run was red"),
+            "the step recurred:\n{}",
+            aar
+        );
+        assert_eq!(
+            memory::len(&s.conn, scope).expect("len"),
+            first.new as i64,
+            "one memory line per lesson"
+        );
+
+        // A different step is a different lesson.
+        std::fs::remove_file(&log).expect("clear");
+        write_at_scope(&s.conn, &root, scope).expect("quiet run");
+        std::fs::write(&log, "FAIL test").expect("gate log");
+        let (_, other) = write_at_scope(&s.conn, &root, scope).expect("other step");
+        assert_eq!(
+            other.new, 1,
+            "another failing step is another lesson: {:?}",
+            other
+        );
+        assert_eq!(
+            memory::len(&s.conn, scope).expect("len"),
+            first.new as i64 + 1,
+            "and it gets its own line"
+        );
+    }
+
+    #[test]
+    fn two_concurrent_runs_count_one_sighting() {
+        let s = Store::new();
+        let scope = "project:test";
+        let root = s.dir.join("repo");
+        std::fs::create_dir_all(&root).expect("root");
+        let path = s.dir.join("rushd.db");
+
+        let first = store::open(&path).expect("one connection");
+        let second = store::open(&path).expect("another connection");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (root_a, root_b) = (root.clone(), root.clone());
+        let (bar_a, bar_b) = (barrier.clone(), barrier.clone());
+
+        let a = std::thread::spawn(move || {
+            bar_a.wait();
+            write_at_scope(&first, &root_a, scope)
+        });
+        let b = std::thread::spawn(move || {
+            bar_b.wait();
+            write_at_scope(&second, &root_b, scope)
+        });
+        a.join().expect("thread").expect("run one");
+        b.join().expect("thread").expect("run two");
+
+        let states = stored_lessons(&s.conn, scope).expect("stored");
+        assert_eq!(states.len(), 1, "one condition, one counter");
+        assert_eq!(
+            states[0].1.count, 1,
+            "two runs of one condition is one sighting, not two"
+        );
+        assert_eq!(
+            memory::len(&s.conn, scope).expect("len"),
+            1,
+            "one memory line"
+        );
+        let lessons = std::fs::read_to_string(root.join("LESSONS.md")).expect("lessons");
+        assert_eq!(
+            lessons.matches("[stale-handoff]").count(),
+            1,
+            "one bullet: {}",
+            lessons
+        );
+    }
+
+    #[test]
+    fn a_new_and_a_recurring_lesson_in_one_run_write_one_bullet_each() {
+        let s = Store::new();
+        let scope = "project:test";
+        let root = s.dir.join("repo");
+        std::fs::create_dir_all(root.join("target")).expect("root");
+        let backlog = "- [ ] one\n- [ ] two\n- [ ] three\n- [ ] four\n- [ ] five\n- [ ] six\n";
+
+        // todo-backlog appears.
+        std::fs::write(root.join("TODO.md"), backlog).expect("todo");
+        write_at_scope(&s.conn, &root, scope).expect("run one");
+
+        // It clears, and gate-red appears instead.
+        std::fs::write(root.join("TODO.md"), "# TODO\n").expect("clear");
+        std::fs::write(root.join("target/gate.log"), "FAIL build").expect("gate log");
+        write_at_scope(&s.conn, &root, scope).expect("run two");
+
+        // Now both are present: one is coming back, one is already known.
+        std::fs::write(root.join("TODO.md"), backlog).expect("todo");
+        let (_, summary) = write_at_scope(&s.conn, &root, scope).expect("run three");
+        assert_eq!(summary.new, 0, "neither is a first sighting: {:?}", summary);
+
+        let lessons = std::fs::read_to_string(root.join("LESSONS.md")).expect("lessons");
+        assert_eq!(
+            lessons.matches("[todo-backlog]").count(),
+            1,
+            "the returning lesson is not written twice: {}",
+            lessons
+        );
+        assert_eq!(
+            lessons.matches("[gate-red").count(),
+            1,
+            "the known lesson is not written again: {}",
+            lessons
+        );
     }
 
     #[test]
