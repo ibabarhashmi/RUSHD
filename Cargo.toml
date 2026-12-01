@@ -10,7 +10,7 @@ keywords = ["agent", "llm", "memory", "sqlite", "automation"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 
 [[bin]]
