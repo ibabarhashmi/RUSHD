@@ -332,41 +332,7 @@ fn http(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> Reply {
-    let mut stream = TcpStream::connect(addr).expect("the door answers");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("a read timeout");
-    let mut request = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-        method, path, addr
-    );
-    for (name, value) in headers {
-        request.push_str(&format!("{}: {}\r\n", name, value));
-    }
-    if let Some(b) = body {
-        request.push_str(&format!("Content-Length: {}\r\n", b.len()));
-    }
-    request.push_str("\r\n");
-    if let Some(b) = body {
-        request.push_str(b);
-    }
-    stream
-        .write_all(request.as_bytes())
-        .expect("the request goes out");
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("the reply comes back");
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
-    let code = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    Reply {
-        code,
-        body: body.to_string(),
-    }
+    try_http(addr, method, path, headers, body).expect("the door answers")
 }
 
 fn try_http(
