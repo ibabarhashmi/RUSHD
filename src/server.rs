@@ -501,8 +501,16 @@ pub fn serve(addr: &str) -> R<()> {
     {
         let settings_pass = config::Settings::load(&store::open_default()?);
         std::thread::spawn(move || loop {
-            if let Ok(mut conn) = store::open_default() {
-                let _ = crate::loops::pass(&mut conn, false);
+            match store::open_default() {
+                Ok(mut conn) => {
+                    // The outcome is recorded, so a failed pass cannot be
+                    // dropped by this daemon: the fault row is what the
+                    // release gate sees.
+                    if let Err(e) = crate::loops::pass_and_record(&mut conn) {
+                        eprintln!("rushd: pass: {e}");
+                    }
+                }
+                Err(e) => eprintln!("rushd: cannot open the store: {e}"),
             }
             std::thread::sleep(std::time::Duration::from_secs(
                 settings_pass.pass_secs.max(1),

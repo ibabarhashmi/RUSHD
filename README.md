@@ -80,7 +80,7 @@ Four loops share one store:
 - **Watch loop.** Deterministic checks repair stuck assignments, effect
   backlogs, tree holes and orphan tickets.
 
-Architecture, invariants (I1–I11) and acceptance gates (G1–G10) are specified in
+Architecture, invariants (I1–I12) and acceptance gates (G1–G10) are specified in
 [`docs/001-architecture.md`](docs/001-architecture.md). The state machine and
 memory contract are in [`docs/002-protocol.md`](docs/002-protocol.md). Every
 choice and the alternatives it beat are in

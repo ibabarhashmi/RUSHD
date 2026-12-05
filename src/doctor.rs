@@ -437,6 +437,90 @@ pub fn run(conn: &Connection) -> R<Report> {
         warn(p11, detail)
     });
 
+    // I12 — the kv rows that own the daemon are readable.  A corrupt row
+    // makes a run fail loudly instead of resetting state, so a store holding
+    // one must not report itself healthy: the daemon refuses to start on a
+    // corrupt pid, and the poll refuses to run on a corrupt offset.
+    //
+    // The retention stamp is not in this set: it is a schedule hint that the
+    // watchdog repairs in-band, so gating on it would hold the release gate
+    // red for a row the system fixes by itself.
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut state_rows: Vec<String> = vec!["instance.pid".to_string()];
+    // A row that cannot be listed cannot be checked, so a failure here is a
+    // failure of the check: skipping the rows would hide the very fault the
+    // check exists for.
+    let mut list_failed = false;
+    match conn.prepare("SELECT k FROM kv WHERE k LIKE 'source.%'") {
+        Ok(mut st) => match st.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(rows) => {
+                for row in rows {
+                    match row {
+                        Ok(k) => {
+                            if k.ends_with(".offset") {
+                                state_rows.push(k);
+                            }
+                        }
+                        Err(_) => list_failed = true,
+                    }
+                }
+            }
+            Err(_) => list_failed = true,
+        },
+        Err(_) => list_failed = true,
+    }
+    state_rows.sort();
+    let mut bad_pid = false;
+    let mut bad_offsets: Vec<String> = Vec::new();
+    for key in &state_rows {
+        let readable = if key.ends_with(".offset") {
+            // strict-read: handled: the doctor names the row; the value is unused
+            store::kv_get_u64_strict(conn, key).is_ok()
+        } else {
+            // strict-read: handled: the doctor names the row; the value is unused
+            store::kv_get_i64_strict(conn, key).is_ok()
+        };
+        if !readable {
+            if key.ends_with(".offset") {
+                bad_offsets.push(key.clone());
+            } else {
+                bad_pid = true;
+            }
+            unreadable.push(key.clone());
+        }
+    }
+    // The repair differs per row kind: deleting the pid row while another
+    // instance runs restores the double-execution hazard, and deleting an
+    // offset row re-reads the file from the start.
+    let mut detail = format!("{} state rows readable", state_rows.len());
+    if !unreadable.is_empty() || list_failed {
+        detail = String::new();
+        if list_failed {
+            detail.push_str("the offset rows could not be listed: the kv table is unreadable\n");
+        }
+        if bad_pid {
+            detail.push_str(
+                "instance.pid is unreadable: make sure no other instance is running, then delete \
+                 the row from the kv table, then restart\n",
+            );
+        }
+        if !bad_offsets.is_empty() {
+            detail.push_str(&format!(
+                "these offset rows are unreadable: {}\nthe offset is unknown: deleting the row \
+                 re-reads the file from the start (deduped by byte offset, but a rotated file can \
+                 replay work) — set a valid offset if you know it; if the file is gone for good, \
+                 delete the row\n",
+                bad_offsets.join(", ")
+            ));
+        }
+    }
+    checks.push(check(
+        "I12",
+        "the rows that own the daemon are readable: instance.pid, source.*.offset",
+        unreadable.is_empty() && !list_failed,
+        detail,
+    ));
+
     Ok(Report { checks })
 }
 
@@ -460,6 +544,110 @@ mod tests {
         let conn = mem();
         let r = run(&conn).unwrap();
         assert!(r.strict_ok(), "{}", r.render());
+    }
+
+    #[test]
+    fn a_corrupt_state_row_is_reported_and_named() {
+        // A corrupt row makes a run fail loudly.  The store must not report
+        // itself healthy when `rushd serve` would refuse to start.
+        let conn = mem();
+        store::kv_set(&conn, "instance.pid", &serde_json::json!("not-a-number")).unwrap();
+        let r = run(&conn).unwrap();
+        let bad = r
+            .fails()
+            .into_iter()
+            .find(|c| c.code == "I12")
+            .unwrap_or_else(|| panic!("the corrupt row must fail a check:\n{}", r.render()));
+        assert!(
+            bad.detail.contains("instance.pid"),
+            "the detail must name the key: {}",
+            bad.detail
+        );
+    }
+
+    #[test]
+    fn a_corrupt_file_offset_is_reported_and_named() {
+        let conn = mem();
+        conn.execute(
+            "INSERT INTO kv(k,v) VALUES(?1,?2)",
+            params!["source./tmp/tail.log.offset", "\"not-a-number\""],
+        )
+        .unwrap();
+        let r = run(&conn).unwrap();
+        let bad = r
+            .fails()
+            .into_iter()
+            .find(|c| c.code == "I12")
+            .unwrap_or_else(|| panic!("the corrupt row must fail a check:\n{}", r.render()));
+        assert!(
+            bad.detail.contains("tail.log.offset"),
+            "the detail must name the key: {}",
+            bad.detail
+        );
+    }
+
+    #[test]
+    fn a_corrupt_retention_stamp_does_not_fail_the_doctor() {
+        // The retention stamp is a schedule hint, not state: the watchdog
+        // repairs it in-band.  The doctor must not hold the release gate red
+        // for a row the daemon repairs by itself.
+        let conn = mem();
+        store::kv_set(&conn, "retention.last", &serde_json::json!("not-a-number")).unwrap();
+        let r = run(&conn).unwrap();
+        assert!(
+            r.strict_ok(),
+            "the watchdog repairs the stamp, so the doctor must not fail:\n{}",
+            r.render()
+        );
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_fails_the_doctor() {
+        // A row that cannot be listed cannot be checked.  Skipping it would
+        // hide the very fault the check exists for: the offset would read as
+        // absent and the file would be re-read from the start.
+        let conn = mem();
+        conn.execute(
+            "INSERT INTO kv(k,v) VALUES(?1,?2)",
+            rusqlite::params![rusqlite::types::Value::Blob(b"source.a".to_vec()), "0"],
+        )
+        .unwrap();
+        let r = run(&conn).unwrap();
+        let bad = r
+            .fails()
+            .into_iter()
+            .find(|c| c.code == "I12")
+            .unwrap_or_else(|| panic!("an unreadable key must fail the check:\n{}", r.render()));
+        assert!(
+            bad.detail.contains("could not be listed"),
+            "the detail must say the rows could not be listed: {}",
+            bad.detail
+        );
+    }
+
+    #[test]
+    fn the_pid_repair_does_not_offer_to_guess_the_value() {
+        // Setting a valid pid by hand restores the double-execution hazard
+        // when another instance is running, so the remedy is to delete the
+        // row, not to guess a value.
+        let conn = mem();
+        store::kv_set(&conn, "instance.pid", &serde_json::json!("not-a-number")).unwrap();
+        let r = run(&conn).unwrap();
+        let bad = r
+            .fails()
+            .into_iter()
+            .find(|c| c.code == "I12")
+            .unwrap_or_else(|| panic!("the corrupt row must fail a check:\n{}", r.render()));
+        assert!(
+            bad.detail.contains("no other instance is running"),
+            "the detail must carry the precondition: {}",
+            bad.detail
+        );
+        assert!(
+            !bad.detail.contains("(or set a valid value)"),
+            "the remedy must not guess the value: {}",
+            bad.detail
+        );
     }
 
     #[test]

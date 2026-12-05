@@ -388,7 +388,9 @@ pub fn drain(conn: &mut Connection, max: usize, inline_launch: bool) -> R<usize>
                     let transient = is_transient(&err);
                     effects::fail(conn, e.id, &err.to_string(), transient)?;
                     if !transient {
-                        store::problem(
+                        // One row per distinct fault: an effect that keeps
+                        // failing must not fill the table once per pass.
+                        store::problem_once(
                             conn,
                             "effect",
                             &format!("{}:{}", e.kind, e.key),
@@ -464,11 +466,32 @@ pub fn serve(conn: &mut Connection) -> R<()> {
     );
     loop {
         let settings = Settings::load(conn);
-        if let Err(e) = pass(conn, false) {
-            store::problem(conn, "pass", "runtime", &e.to_string())?;
-        }
+        pass_and_record(conn)?;
         std::thread::sleep(Duration::from_secs(settings.pass_secs));
     }
+}
+
+/// Run one pass and record its outcome.
+///
+/// Every daemon records the outcome the same way, so a failed pass cannot be
+/// dropped by one of them: the fault row is what the release gate sees.
+pub(crate) fn pass_and_record(conn: &mut Connection) -> R<()> {
+    let outcome = pass(conn, false);
+    record_pass(conn, outcome)
+}
+
+/// Record the outcome of a pass.
+///
+/// A failed pass writes one row per distinct fault, so a pass that keeps
+/// failing does not fill the table once per pass.  A pass that works clears
+/// the rows it wrote: a fault that is over must not hold the release gate
+/// red, and a fault that comes back writes a fresh row.
+fn record_pass(conn: &mut Connection, outcome: R<(usize, usize)>) -> R<()> {
+    match outcome {
+        Ok(_) => store::clear_problems(conn, "pass")?,
+        Err(e) => store::problem_once(conn, "pass", "runtime", &e.to_string())?,
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- watchdog
@@ -477,7 +500,7 @@ pub fn serve(conn: &mut Connection) -> R<()> {
 /// requeue the first instance's running effects: that would run the work
 /// twice.
 pub fn claim_instance(conn: &Connection) -> R<bool> {
-    let holder: Option<i64> = store::kv_get(conn, "instance.pid").and_then(|v| v.as_i64());
+    let holder: Option<i64> = store::kv_get_i64_strict(conn, "instance.pid")?;
     let me = std::process::id() as i64;
     if let Some(pid) = holder {
         if pid != me && util::pid_alive(pid) {
@@ -569,10 +592,34 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
     }
     // Retention runs once a day: the store must not grow without bound, but
     // the check itself must not cost a write on every pass.
-    let last: i64 = store::kv_get(conn, "retention.last")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    if util::unix_now() - last > 86_400 {
+    //
+    // The stamp says when retention last ran.  An unreadable stamp does not
+    // mean "retention is off": it means "we do not know", so retention runs
+    // now and the stamp is rewritten.  The event records the repair.
+    //
+    // The stamp is rewritten first: if the work below fails, the next pass
+    // must not repeat the repair for ever.
+    // strict-read: handled: the stamp is repaired below; the error is not retried
+    let (last, force) = match store::kv_get_i64_strict(conn, "retention.last") {
+        Ok(v) => (v.unwrap_or(0), false),
+        Err(e) => {
+            // The stamp and its record are one transaction: a crash between
+            // them must not leave the repair without a record.
+            let why = e.to_string();
+            store::with_tx(conn, |tx| {
+                store::kv_set(tx, "retention.last", &json!(util::unix_now()))?;
+                store::emit(tx, "watchdog.retention.repaired", None, json!({"why": why}))?;
+                Ok(())
+            })?;
+            (0, true)
+        }
+    };
+    let due = force
+        || match util::unix_now().checked_sub(last) {
+            Some(delta) => !(0..=86_400).contains(&delta),
+            None => true,
+        };
+    if due {
         let (blobs, messages) = store::retention(conn, settings.retention_days)?;
         store::kv_set(conn, "retention.last", &json!(util::unix_now()))?;
         if blobs + messages > 0 {
@@ -585,4 +632,144 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
+        conn
+    }
+
+    #[test]
+    fn a_recovered_pass_clears_its_fault_row() {
+        // A fault that is over must not hold the release gate red, and a
+        // fault that comes back must write a fresh row.
+        let mut conn = mem();
+        record_pass(
+            &mut conn,
+            Err(crate::Error::Msg("the disk is full".to_string())),
+        )
+        .unwrap();
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(open, 1, "the failed pass leaves the fault open");
+        record_pass(
+            &mut conn,
+            Err(crate::Error::Msg("the disk is full".to_string())),
+        )
+        .unwrap();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 1, "the same fault is one row");
+        record_pass(&mut conn, Ok((0, 0))).unwrap();
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(open, 0, "a pass that works clears the fault");
+        record_pass(
+            &mut conn,
+            Err(crate::Error::Msg("the disk is full".to_string())),
+        )
+        .unwrap();
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(open, 1, "the fault that comes back is open again");
+    }
+
+    #[test]
+    fn a_malformed_instance_pid_stops_the_claim_instead_of_ignoring_it() {
+        // Ignoring a broken pid could let a second instance requeue the first
+        // instance's running effects: the work would run twice.
+        let conn = mem();
+        store::kv_set(&conn, "instance.pid", &json!("not-a-number")).unwrap();
+        let err = claim_instance(&conn).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("instance.pid"),
+            "the error must name the key: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_retention_stamp_runs_retention_instead_of_wedging_the_watchdog() {
+        // The stamp says when retention last ran.  An unreadable stamp does
+        // not mean "retention is off": it means "we do not know", so retention
+        // runs now and the stamp is rewritten.
+        let mut conn = mem();
+        let old = crate::util::iso(crate::util::unix_now() - 400 * 86_400);
+        conn.execute(
+            "INSERT INTO message(session,role,content,at) VALUES('s','user','x',?1)",
+            rusqlite::params![old],
+        )
+        .unwrap();
+        store::kv_set(&conn, "retention.last", &json!("not-a-number")).unwrap();
+        watchdog_light(&mut conn).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "retention must run when the stamp is unreadable");
+        let stamp = store::kv_get_i64_strict(&conn, "retention.last").unwrap();
+        assert!(
+            stamp.unwrap_or(0) > 0,
+            "the stamp must be rewritten with a valid value"
+        );
+    }
+
+    #[test]
+    fn a_malformed_retention_stamp_records_the_repair() {
+        // The repair must be visible: the event names what was repaired and
+        // why.  Without it the row is fixed silently and the operator never
+        // learns that the store was damaged.
+        let mut conn = mem();
+        store::kv_set(&conn, "retention.last", &json!("not-a-number")).unwrap();
+        watchdog_light(&mut conn).unwrap();
+        let events: Vec<String> = conn
+            .prepare("SELECT data FROM event WHERE kind='watchdog.retention.repaired'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "the repair must be recorded exactly once: {events:?}"
+        );
+        assert!(
+            events[0].contains("retention.last"),
+            "the event must name the key: {}",
+            events[0]
+        );
+    }
+
+    #[test]
+    fn a_malformed_retention_stamp_is_repaired_once() {
+        // The repair must not repeat every pass: a stamp that stays broken
+        // would write an event and a problem row for ever.
+        let mut conn = mem();
+        store::kv_set(&conn, "retention.last", &json!("not-a-number")).unwrap();
+        watchdog_light(&mut conn).unwrap();
+        watchdog_light(&mut conn).unwrap();
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM event WHERE kind='watchdog.retention.repaired'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "the repair must not repeat every pass");
+    }
 }

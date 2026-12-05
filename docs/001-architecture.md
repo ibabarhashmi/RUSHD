@@ -84,7 +84,7 @@ itself — restart-safe at every step.*
 | `prompts.rs` | system prompts, memory block, inline & spill |
 | `server.rs` | HTTP: `/trigger`, `/status`, `/tickets`, `/memory`, `/health`; token auth |
 | `egress.rs` | deny-internal egress rules for worker HTTP |
-| `doctor.rs` | invariants I0-I11 + strict mode |
+| `doctor.rs` | invariants I0-I12 + strict mode |
 | `evals.rs` | the gate suite (scenarios + assertions) |
 | `handoff.rs` | HANDOFF.md generator and the staleness gate |
 | `aar.rs` | after action review, lessons |
@@ -105,6 +105,7 @@ itself — restart-safe at every step.*
 | I9 | an assignment interrupted by a crash is closed and the ticket gets a fresh assignment; a follow-up on an open ticket always starts a live assignment |
 | I10 | `report(kind=ready)` implies the worker ended its turn |
 | I11 | the kernel reports its own problems: no open problem survives a green gate |
+| I12 | the kv rows that own the daemon are readable: `instance.pid` and every `source.*.offset` |
 
 ## Acceptance gates (the recursive feedback loop)
 
