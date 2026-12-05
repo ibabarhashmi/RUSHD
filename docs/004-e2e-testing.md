@@ -1,0 +1,150 @@
+# 004 — End-to-end testing from a user's point of view
+
+**The contract.** The end-to-end suite drives the binary an operator runs, in a
+scratch `RUSHD_HOME`, with the mock brain. There are no library shortcuts: if
+a scenario passes, the shipped binary does that thing. If a scenario fails, the
+person who reads the failure sees the command, the exit code and the output —
+the same three things a user would see.
+
+## 1. Why this exists
+
+The repo already had two kinds of verification, and neither covered the user:
+
+- `src/evals.rs` — the eval gates (`memory`, `kernel`, `effects`, `e2e`,
+  `crash`, `adversarial`, `doctor`, `aar`). Fast and deterministic, but they
+  call library functions inside the test process. They cannot catch a broken
+  command line, a door that answers the wrong code, a daemon that refuses to
+  start, or a store that a second process cannot open.
+- `scripts/audit/probe.sh` — real-binary security probes (P1–P12). Real
+  processes, but each probe hunts one specific defect; it is not a journey,
+  and it needs `sqlite3`, `curl` and `python3`.
+
+This suite is the journey: the commands a person types, in the order they type
+them, plus the failures they will hit when the machine is in a bad state.
+
+## 2. How to run it
+
+| Where | Command | What it shows |
+|---|---|---|
+| Local, readable | `./scripts/e2e.sh` | every command and its output, as a user sees it |
+| Local, one at a time | `./scripts/e2e.sh --serial` | the same, scenario by scenario |
+| Local, fast | `cargo test --test e2e_user_journey` | pass/fail only |
+| The gate | `./scripts/gate.sh` | the suite, plus build, lint, eval, doctor, handoff |
+| CI | `cargo test --locked` | ubuntu and macos, on every push |
+
+The suite is an ordinary integration test, so `cargo test` runs it: no
+workflow change, and a broken journey fails the same command that runs the
+unit tests.
+
+## 3. The scenarios
+
+This table is the checklist. It changes in the same pull request as the code.
+
+| # | Scenario | The user's story | What it proves | The evidence |
+|---|---|---|---|---|
+| 1 | `a_first_run_explains_itself` | "I just installed it — what do I do?" | the help, the version, `init`, and `status` work on an empty machine; `init` creates the store and the work root | the printed paths; the files on disk |
+| 2 | `the_brain_and_the_settings_can_be_configured` | "I want a different brain and a different retention." | `brain set`, `brain`, `brain test`, `config <KEY> <VALUE>` and `config` all round-trip | the printed values |
+| 3 | `a_note_is_remembered_and_can_be_found_again` | "I wrote something down. Can I find it?" | `note` numbers and scopes the line, `wake` shows it, `recall` finds it, and a miss says so | the printed text |
+| 4 | `a_request_becomes_a_ticket_with_a_reply` | "I asked for something. What happened?" | a request becomes a ticket, the worker answers, the ticket waits for the person, and the store summary counts it | the `ticket`, `[result]`, `stage:` lines; `tickets`; `status` |
+| 5 | `the_doctor_is_green_on_a_healthy_store` | "Is my store sane?" | `doctor --strict` is green on a store that has done real work | 14 checks, 0 failed, 0 warnings |
+| 6 | `a_corrupt_pid_row_fails_the_doctor_and_stops_the_daemon` | "The daemon will not start and the doctor says something is wrong." | a corrupt `instance.pid` fails I12 by name, the daemon refuses to start on it, and deleting the row the doctor named repairs it | the I12 detail; the daemon's exit code and message |
+| 7 | `a_corrupt_offset_row_fails_the_doctor_and_stops_the_poll` | "My file feed is broken." | a corrupt `source.*.offset` fails I12 by name, the poll stops instead of replaying the file, and no new work is started | the I12 detail; the poll's exit code; the trigger count |
+| 8 | `the_same_file_is_not_read_twice` | "Will a restarted poller do the same work twice?" | the offset row deduplicates the file: the second poll reads nothing and adds no trigger | `0 trigger(s)`; the trigger count |
+| 9 | `a_second_daemon_refuses_to_start` | "I started the daemon twice by accident." | the second daemon exits instead of running beside the first: one store, one writer | the exit code; the refusal message |
+| 10 | `the_http_door_answers_a_user` | "Can I talk to it over HTTP? Is the door locked?" | `/health` is public, every other route needs the token, `Authorization: Bearer` works, and the wrong method, route, content type, body and origin are refused with the right code | 200 / 401 / 403 / 404 / 405 / 415 |
+| 11 | `an_http_request_becomes_a_ticket_a_report_and_a_reply` | "I posted a request to the door. Did it do the work?" | the door hands back the ticket, the daemon runs the work in its pass, and the reply is delivered once to the outbox | the JSON body; the report row; the outbox line |
+| 12 | `work_survives_a_crash` | "The host died with work in flight." | after a `SIGKILL` the ticket, the report and the reply are all still there, the reply was delivered once, and the restarted daemon takes over the store | the row counts before and after; the outbox; `doctor --strict` |
+| 13 | `the_aar_and_the_handoff_write_what_the_operator_needs` | "What did I learn? Where is the state I left?" | `aar` writes `AAR.md` and `LESSONS.md`, `handoff` writes `HANDOFF.md`, and `handoff --check` says it is fresh | the printed lines; the files on disk |
+| 14 | `the_cli_refuses_bad_input` | "I typed it wrong." | `note`, `recall`, `ask`, `poll` and an unknown command fail with a line that says what was missing | the exit code; the message |
+
+## 4. A run, from the outside
+
+What `./scripts/e2e.sh --serial` prints (trimmed; `$RUSHD_HOME` stands in for
+the scratch path):
+
+```
+$ rushd init
+  rushd home: $RUSHD_HOME
+  store:      $RUSHD_HOME/rushd.db
+  work:       $RUSHD_HOME/work
+  brain:      mock
+
+  Next: rushd ask "rushd make a health endpoint"
+$ rushd ask make a health endpoint
+  ticket b95fc9f1efefe76471c5d17f
+  [acknowledgement] On it: make a health endpoint
+  [result] did the thing
+  stage: person/review
+$ rushd doctor --strict
+  ok    I11      no open problems
+  ok    I12      the rows that own the daemon are readable: instance.pid, source.*.offset
+
+  14 checks · 0 failed · 0 warnings
+```
+
+And the failure a person meets when the machine is in a bad state:
+
+```
+$ rushd serve
+  ! rushd: another instance holds the store; this daemon refuses to start: one store, one writer
+```
+
+## 5. How to add a scenario
+
+1. **Write the user's sentence first.** "I typed X and expected Y." A scenario
+   without a sentence is usually a unit test in the wrong place.
+2. **Use `Home`.** It gives the test its own store, working directory and
+   environment: the scratch home, a fixed scope, and the mock brain. Never
+   touch the developer's real `~/.rushd`.
+3. **Drive the binary.** `home.ok(&["ask", "…"])` runs a command that must
+   succeed and returns what it printed; `home.run(&["…"])` is for commands that
+   must fail; `home.bounded(&["serve"], 20)` is for a process that may not
+   return on its own.
+4. **Assert on what the user sees**: the printed text and the exit code. Read
+   the store only for what the user cannot see on screen (`home.count(...)`).
+5. **Wait by polling.** `wait_until(deadline, || condition)` ends when the
+   thing happens or when the deadline says the test is broken. A fixed sleep
+   that hopes is not allowed.
+6. **Let the daemon die.** `Daemon` is killed when it is dropped; a crash
+   scenario uses `SIGKILL`, which is what a real crash is.
+7. **Add the row to §3 in the same pull request.** A scenario that is not in
+   the table is a scenario nobody knows about.
+8. **Run `./scripts/e2e.sh` and `./scripts/gate.sh`.** Both must be green.
+
+## 6. The rules that keep it honest
+
+- **No network, no key.** The mock brain only. Provider keys are removed from
+  the environment of every command, so a test cannot reach a provider by
+  accident.
+- **One scratch home per test.** The tests run in parallel and cannot see each
+  other's state.
+- **No test depends on another test.** Each scenario is the whole story.
+- **Waits are polls with a deadline.** Nothing sleeps and hopes.
+- **Every daemon is killed.** No test leaves a process behind.
+- **Ports are retried.** A port can be taken between choosing it and binding
+  it, so opening the door is retried before the test gives up.
+- **Assertions are on output, not on internals.** The suite is allowed to
+  break when the product's behaviour changes; it is not allowed to break
+  because a private function was renamed.
+
+## 7. What this suite does not cover
+
+| Gap | Why it is not here | What covers it instead |
+|---|---|---|
+| A real model | a provider call is slow, costs money, and is not deterministic | `rushd eval live` (needs `RUSHD_EVAL_LIVE=1` and a key) |
+| Load and soak | a pass loop under pressure is a different kind of test | none yet — an open item, not a covered risk |
+| A second host | Rushd is one store on one machine | outside v0.1 |
+| Windows | the product uses Unix process groups and permission bits | outside v0.1 |
+| A service manager | v0.1 has no unit file; the operator runs the daemon | operator step |
+| The compaction plugin | it belongs to the harness, not the binary | `scripts/plugin-proof.sh`, run by the gate |
+| Security defects with a known shape | probes hunt one defect each | `scripts/audit/probe.sh` |
+
+## 8. Maintenance
+
+- §3 is the checklist: it is updated with the code, never after it.
+- A deleted scenario is deleted from the table in the same pull request.
+- The guide is the entry point for the next person: if a scenario is hard to
+  understand here, the scenario is hard to use.
+- Last verified: 2026-12-05 — `./scripts/e2e.sh --serial`: 14 passed, 0
+  failed; six consecutive runs (five parallel, one serial) green; the full
+  gate green.
