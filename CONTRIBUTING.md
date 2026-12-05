@@ -61,12 +61,6 @@ adds the handoff freshness check and the harness plugin proof.
 
 Keep each module's public surface as small as its caller needs.
 
-## Naming
-
-Names describe intent, not a sentence: `bash_disabled_by_default`, not
-`bash_is_off_until_the_operator_turns_it_on`. Prefer the shortest name that is
-still unambiguous at the call site.
-
 ## Commits
 
 Conventional Commits, one idea per commit:
