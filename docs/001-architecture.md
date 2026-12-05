@@ -126,6 +126,13 @@ writes a lesson back into memory.
 | G8 live | `rushd eval live` | real brain, one small task (skipped if no brain) |
 | G9 aar | `rushd aar` | lesson written to memory, recalled at next wake |
 | G10 handoff | `rushd handoff --check` | the resume file is fresh and complete |
+| G11 user journey | `./scripts/e2e.sh` | the shipped binary as a user drives it: commands, door, daemon, crash |
+
+The gates above run inside one process. G11 runs the binary itself, in a
+scratch home, with the mock brain: the guide is `docs/004-e2e-testing.md`.
+The same journey with a real model is opt-in and outside the gate
+(`./scripts/e2e-real.sh`), because a provider call costs money and is not
+deterministic.
 
 ## Compaction protocol (enforced, not advised)
 
