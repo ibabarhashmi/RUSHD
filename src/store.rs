@@ -263,14 +263,6 @@ pub fn kv_del(conn: &Connection, k: &str) -> R<()> {
     Ok(())
 }
 
-pub fn problem(conn: &Connection, code: &str, reference: &str, text: &str) -> R<()> {
-    conn.execute(
-        "INSERT INTO problem(code,ref,text,at) VALUES(?1,?2,?3,?4)",
-        params![code, reference, text, crate::util::now()],
-    )?;
-    Ok(())
-}
-
 /// A problem row that is written once per distinct fault.
 ///
 /// The fault is the code and the reference: the thing that failed.  The
@@ -311,25 +303,49 @@ pub fn problem_once(conn: &mut Connection, code: &str, reference: &str, text: &s
     })
 }
 
-/// Clear the open problem rows with this code.  A fault that is over must not
-/// hold the release gate red, and a fault that comes back writes a fresh row.
+/// Clear the open problem rows with this code.
 ///
 /// The write only happens when there is a row to clear: an idle daemon must
-/// not pay for a durable write on every pass.
-pub fn clear_problems(conn: &Connection, code: &str) -> R<()> {
-    let open: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM problem WHERE code=?1 AND cleared=0",
-        params![code],
-        |r| r.get(0),
-    )?;
-    if open == 0 {
-        return Ok(());
-    }
-    conn.execute(
-        "UPDATE problem SET cleared=1 WHERE code=?1 AND cleared=0",
-        params![code],
-    )?;
-    Ok(())
+/// not pay for a durable write on every pass.  The rows are read and cleared
+/// in one transaction, so a fault written after the read is not cleared by
+/// mistake.
+pub fn clear_problems(conn: &mut Connection, code: &str) -> R<()> {
+    clear_problem_rows(conn, code, None)
+}
+
+/// Clear the open problem rows with this code and reference.
+///
+/// A fault that names one thing is cleared by naming it: a ticket that is no
+/// longer stuck must not clear another ticket's fault.
+pub fn clear_problem(conn: &mut Connection, code: &str, reference: &str) -> R<()> {
+    clear_problem_rows(conn, code, Some(reference))
+}
+
+/// Clear the open rows of one code, optionally narrowed to one reference.
+fn clear_problem_rows(conn: &mut Connection, code: &str, reference: Option<&str>) -> R<()> {
+    with_tx(conn, |tx| {
+        let ids: Vec<i64> = match reference {
+            Some(reference) => {
+                let mut st =
+                    tx.prepare("SELECT id FROM problem WHERE code=?1 AND ref=?2 AND cleared=0")?;
+                let rows = st.query_map(params![code, reference], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut st = tx.prepare("SELECT id FROM problem WHERE code=?1 AND cleared=0")?;
+                let rows = st.query_map(params![code], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        if ids.is_empty() {
+            // Nothing to clear: an idle daemon pays no durable write.
+            return Ok(());
+        }
+        for id in ids {
+            tx.execute("UPDATE problem SET cleared=1 WHERE id=?1", params![id])?;
+        }
+        Ok(())
+    })
 }
 
 pub fn problems(conn: &Connection) -> R<Vec<(String, String, String, String)>> {
@@ -377,6 +393,39 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(DDL_FOR_TESTS).unwrap();
         conn
+    }
+
+    #[test]
+    fn a_fault_is_cleared_by_its_own_reference_only() {
+        // A fault that names one thing is cleared by naming it: a ticket that
+        // is over must not clear another ticket's fault.
+        let mut conn = mem();
+        problem_once(&mut conn, "stuck", "ticket-a", "no sign of life").unwrap();
+        problem_once(&mut conn, "stuck", "ticket-b", "no sign of life").unwrap();
+        clear_problem(&mut conn, "stuck", "ticket-a").unwrap();
+        let open: Vec<String> = {
+            let mut st = conn
+                .prepare("SELECT ref FROM problem WHERE code='stuck' AND cleared=0")
+                .unwrap();
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        assert_eq!(open, vec!["ticket-b".to_string()], "one fault is over");
+    }
+
+    #[test]
+    fn clearing_a_fault_that_is_not_there_writes_nothing() {
+        // An idle daemon must not pay for a durable write on every pass.
+        let mut conn = mem();
+        clear_problem(&mut conn, "stuck", "ticket-a").unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "nothing to clear, nothing written");
     }
 
     #[test]
@@ -437,7 +486,7 @@ mod tests {
         // fault that returns must be visible again.
         let mut conn = mem();
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
-        clear_problems(&conn, "pass").unwrap();
+        clear_problems(&mut conn, "pass").unwrap();
         let open: i64 = conn
             .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
                 r.get(0)
@@ -462,7 +511,7 @@ mod tests {
         let mut conn = mem();
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
         problem_once(&mut conn, "effect", "a:1", "the disk is full").unwrap();
-        clear_problems(&conn, "pass").unwrap();
+        clear_problems(&mut conn, "pass").unwrap();
         let open: i64 = conn
             .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
                 r.get(0)

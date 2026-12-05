@@ -382,6 +382,9 @@ pub fn drain(conn: &mut Connection, max: usize, inline_launch: bool) -> R<usize>
             match handle(conn, &e, inline_launch) {
                 Ok(()) => {
                     effects::complete(conn, e.id)?;
+                    // The fault that wrote this row is over: the effect works
+                    // now, so the row must not hold the release gate red.
+                    store::clear_problem(conn, "effect", &format!("{}:{}", e.kind, e.key))?;
                     ran += 1;
                 }
                 Err(err) => {
@@ -503,6 +506,16 @@ pub fn claim_instance(conn: &Connection) -> R<bool> {
     let holder: Option<i64> = store::kv_get_i64_strict(conn, "instance.pid")?;
     let me = std::process::id() as i64;
     if let Some(pid) = holder {
+        if pid <= 0 {
+            // The row is an integer, so the strict read cannot tell it is
+            // wrong; the value can.  A pid that cannot be a process id is a
+            // corrupt row: overwriting it would make the corruption disappear
+            // and let a second instance claim the store.
+            return Err(crate::Error::Msg(format!(
+                "instance.pid holds {pid}, which is not a process id: the row is corrupt; make \
+                 sure no other instance is running, then delete the row"
+            )));
+        }
         if pid != me && util::pid_alive(pid) {
             return Ok(false);
         }
@@ -519,8 +532,13 @@ pub fn claim_instance(conn: &Connection) -> R<bool> {
 pub fn watchdog_startup(conn: &mut Connection) -> R<Vec<String>> {
     let mut actions = Vec::new();
     if !claim_instance(conn)? {
-        actions.push("another instance holds the store; startup repairs skipped".to_string());
-        return Ok(actions);
+        // One store, one writer.  A daemon that cannot claim the store must
+        // not run passes beside the instance that owns it: two writers on one
+        // store run the work twice.
+        return Err(crate::Error::Msg(
+            "another instance holds the store; this daemon refuses to start: one store, one writer"
+                .to_string(),
+        ));
     }
     let n = effects::requeue_running(conn)?;
     if n > 0 {
@@ -561,7 +579,9 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
     // A running assignment that has gone quiet for too long is not making
     // progress.  The heartbeat (the assignment's `started_at`, refreshed each
     // turn) is the liveness signal: a worker thread shares the process id.
+    let mut live_tickets: Vec<String> = Vec::new();
     for (assignment, ticket, _pid, _started) in kernel::running_assignments(conn)? {
+        live_tickets.push(ticket.clone());
         let age = kernel::assignment_age(conn, &assignment)?;
         if age > settings.stuck_secs {
             let why = format!("no sign of life for {}s", age);
@@ -573,8 +593,20 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
                 &format!("watchdog: {} ({})", why, assignment),
                 Some("Should this be retried?"),
             )?;
-            store::problem(conn, "stuck", &ticket, &why)?;
+            // One row per ticket: a ticket that stalls again refreshes the
+            // row it already has, so the table cannot grow at the incident
+            // rate and the open-problem count measures the faults, not the
+            // clock.
+            store::problem_once(conn, "stuck", &ticket, &why)?;
             store::emit(conn, "watchdog.repair", Some(&ticket), json!({"why": why}))?;
+        }
+    }
+    // A fault that is over must not hold the release gate red.  An assignment
+    // that is no longer running cannot be stuck, so its row is cleared: the
+    // fault named one ticket, and only that ticket is cleared with it.
+    for (code, reference, _text, _at) in store::problems(conn)? {
+        if code == "stuck" && !live_tickets.contains(&reference) {
+            store::clear_problem(conn, "stuck", &reference)?;
         }
     }
     // Compression backlog: keep the tree from falling behind the log.
@@ -687,6 +719,58 @@ mod tests {
             })
             .unwrap();
         assert_eq!(open, 1, "the fault that comes back is open again");
+    }
+
+    #[test]
+    fn a_stuck_fault_is_cleared_when_the_assignment_is_gone() {
+        // A fault that is over must not hold the release gate red: an
+        // assignment that is no longer running cannot be stuck, so its row is
+        // cleared.
+        let mut conn = mem();
+        store::problem_once(&mut conn, "stuck", "ticket-a", "no sign of life").unwrap();
+        watchdog_light(&mut conn).unwrap();
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(open, 0, "the fault is over");
+    }
+
+    #[test]
+    fn a_pid_that_cannot_be_a_process_id_stops_the_claim() {
+        // The row is an integer, so the strict read succeeds, but the value
+        // cannot be a process id: the row is corrupt.  Overwriting it would
+        // make the corruption disappear and let a second instance claim the
+        // store, so the claim fails and names the key.
+        let conn = mem();
+        store::kv_set(&conn, "instance.pid", &json!(-1)).unwrap();
+        let err = claim_instance(&conn).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("instance.pid"),
+            "the error must name the key: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_second_instance_refuses_to_start() {
+        // One store, one writer: a daemon that cannot claim the store must
+        // not run passes beside the instance that owns it.
+        let mut conn = mem();
+        let mut holder = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a live process to hold the store");
+        store::kv_set(&conn, "instance.pid", &json!(holder.id() as i64)).unwrap();
+        let err = watchdog_startup(&mut conn).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("another instance"),
+            "the error must say why: {msg}"
+        );
+        let _ = holder.kill();
+        let _ = holder.wait();
     }
 
     #[test]

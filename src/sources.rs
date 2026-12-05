@@ -86,9 +86,19 @@ pub fn poll_file(conn: &mut Connection, path: &str, thread: &str) -> R<Vec<kerne
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     if offset > text.len() {
-        // The file was truncated: start again rather than lose the tail.
-        store::kv_set(conn, &key, &json!(0))?;
-        return poll_file(conn, path, thread);
+        // The offset is past the end of the file.  The row is state: it says
+        // how far the file was read.  An offset that does not fit the file
+        // means the file was rotated or truncated, or the row is wrong — and
+        // the two cannot be told apart without more state than the store
+        // keeps.  The poll does not guess: a reset re-reads the file from the
+        // start and starts work that already ran, so the poll fails and names
+        // the row.  The doctor says what deleting the row costs.
+        return Err(crate::Error::Msg(format!(
+            "source offset {key} is {offset}, past the end of {path} ({} bytes): the file was \
+             rotated or truncated, or the row is wrong; deleting the row re-reads the file from \
+             the start (deduped by byte offset, but a rotated file can replay work)",
+            text.len()
+        )));
     }
     // The offset must land on a character boundary: the file may hold
     // multi-byte text, and a byte offset in the middle of a character is a
@@ -261,6 +271,29 @@ mod tests {
         let got = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
         assert_eq!(got.len(), 1, "the finished line arrives once");
         assert!(!got[0].duplicate);
+    }
+
+    #[test]
+    fn an_offset_past_the_end_of_the_file_stops_the_poll() {
+        // The offset is state: an offset past the end of the file means the
+        // file was rotated or truncated, or the row is wrong.  The poll does
+        // not guess: a reset re-reads the file from the start and can replay
+        // work that already ran, so the poll fails and names the row.
+        let mut conn = mem();
+        let path = tmp_file("short-file", "a line worth doing\n");
+        let key = format!("source.{}.offset", path.display());
+        store::kv_set(&conn, &key, &json!(9999)).unwrap();
+        let err = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("offset"), "the error must name the key: {msg}");
+        let offset: String = conn
+            .query_row("SELECT v FROM kv WHERE k=?1", [&key], |r| r.get(0))
+            .unwrap();
+        assert_eq!(offset, "9999", "the poll must not rewrite the offset");
+        let triggers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM trigger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(triggers, 0, "a wrong offset must not start work");
     }
 
     #[test]

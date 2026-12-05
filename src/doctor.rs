@@ -477,8 +477,17 @@ pub fn run(conn: &Connection) -> R<Report> {
             // strict-read: handled: the doctor names the row; the value is unused
             store::kv_get_u64_strict(conn, key).is_ok()
         } else {
+            // The row is an integer, so the strict read cannot tell a wrong
+            // value from a good one; the value can.  A pid that cannot be a
+            // process id is a corrupt row, and the daemon refuses to start on
+            // it, so the doctor must not call it readable.
+            //
             // strict-read: handled: the doctor names the row; the value is unused
-            store::kv_get_i64_strict(conn, key).is_ok()
+            match store::kv_get_i64_strict(conn, key) {
+                Ok(Some(pid)) => pid > 0,
+                Ok(None) => true,
+                Err(_) => false,
+            }
         };
         if !readable {
             if key.ends_with(".offset") {
@@ -558,6 +567,26 @@ mod tests {
             .into_iter()
             .find(|c| c.code == "I12")
             .unwrap_or_else(|| panic!("the corrupt row must fail a check:\n{}", r.render()));
+        assert!(
+            bad.detail.contains("instance.pid"),
+            "the detail must name the key: {}",
+            bad.detail
+        );
+    }
+
+    #[test]
+    fn a_pid_that_cannot_be_a_process_id_is_reported_as_unreadable() {
+        // The row is an integer, so the strict read succeeds, but the value
+        // cannot be a process id: the daemon refuses to start on it, so the
+        // doctor must not call the store healthy.
+        let conn = mem();
+        store::kv_set(&conn, "instance.pid", &serde_json::json!(-1)).unwrap();
+        let r = run(&conn).unwrap();
+        let bad = r
+            .fails()
+            .into_iter()
+            .find(|c| c.code == "I12")
+            .unwrap_or_else(|| panic!("the bad pid must fail a check:\n{}", r.render()));
         assert!(
             bad.detail.contains("instance.pid"),
             "the detail must name the key: {}",

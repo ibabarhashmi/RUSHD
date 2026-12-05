@@ -497,6 +497,15 @@ pub fn serve(addr: &str) -> R<()> {
         token_path().display(),
         TOKEN_HEADER
     );
+    // The front door is a host too: it repairs what the last crash left
+    // behind before it accepts work — and it claims the store before any pass
+    // runs, so a corrupt pid stops the daemon before it can run work.
+    {
+        let mut conn = store::open_default()?;
+        for action in crate::loops::watchdog_startup(&mut conn)? {
+            eprintln!("rushd: {}", action);
+        }
+    }
     // Kernel loop in its own thread with its own connection.
     {
         let settings_pass = config::Settings::load(&store::open_default()?);
@@ -516,14 +525,6 @@ pub fn serve(addr: &str) -> R<()> {
                 settings_pass.pass_secs.max(1),
             ));
         });
-    }
-    // The front door is a host too: it repairs what the last crash left
-    // behind before it accepts work.
-    {
-        let mut conn = store::open_default()?;
-        for action in crate::loops::watchdog_startup(&mut conn)? {
-            eprintln!("rushd: {}", action);
-        }
     }
     // One store for the front door: the schema runs once, not per request.
     let conn = Arc::new(Mutex::new(store::open_default()?));
