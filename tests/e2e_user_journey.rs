@@ -292,11 +292,7 @@ fn a_corrupt_offset_row_fails_the_doctor_and_stops_the_poll() {
     );
 
     let key = format!("source.{}.offset", feed.display());
-    assert_eq!(
-        home.count(&format!("SELECT COUNT(*) FROM kv WHERE k='{}'", key)),
-        1,
-        "the poll must leave an offset row"
-    );
+    assert_eq!(home.kv_count(&key), 1, "the poll must leave an offset row");
 
     // The offset is corrupt: the poll cannot tell where it stopped.
     home.kv_set_raw(&key, "{oops");
@@ -423,6 +419,14 @@ fn the_http_door_answers_a_user() {
     );
 
     // Everything else needs the token.
+    for route in ["/status", "/tickets", "/memory"] {
+        let open = door.get(route);
+        assert_eq!(
+            open.code, 401,
+            "{} without a token must be refused: {}",
+            route, open.body
+        );
+    }
     let status = door.get("/status");
     assert_eq!(status.code, 401, "status without a token: {}", status.body);
 
@@ -564,6 +568,16 @@ fn an_http_request_becomes_a_ticket_a_report_and_a_reply() {
         "the reply must be delivered:\n{}",
         outbox
     );
+    // One copy, not two: the reply is sent once.
+    let copies = outbox
+        .lines()
+        .filter(|line| line.split('\t').nth(2) == Some("result"))
+        .count();
+    assert_eq!(
+        copies, 1,
+        "the reply must be delivered exactly once:\n{}",
+        outbox
+    );
 
     let tickets = door.get_auth("/tickets");
     assert_eq!(tickets.code, 200, "tickets: {}", tickets.body);
@@ -575,7 +589,7 @@ fn an_http_request_becomes_a_ticket_a_report_and_a_reply() {
 }
 
 #[test]
-fn work_survives_a_crash() {
+fn completed_work_survives_a_daemon_kill() {
     let home = Home::new("crash");
     home.ok(&["init"]);
     let mut door = Door::open(&home);

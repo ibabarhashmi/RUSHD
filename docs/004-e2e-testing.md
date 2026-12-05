@@ -51,9 +51,9 @@ This table is the checklist. It changes in the same pull request as the code.
 | 7 | `a_corrupt_offset_row_fails_the_doctor_and_stops_the_poll` | "My file feed is broken." | a corrupt `source.*.offset` fails I12 by name, the poll stops instead of replaying the file, and no new work is started | the I12 detail; the poll's exit code; the trigger count |
 | 8 | `the_same_file_is_not_read_twice` | "Will a restarted poller do the same work twice?" | the offset row deduplicates the file: the second poll reads nothing and adds no trigger | `0 trigger(s)`; the trigger count |
 | 9 | `a_second_daemon_refuses_to_start` | "I started the daemon twice by accident." | the second daemon exits instead of running beside the first: one store, one writer | the exit code; the refusal message |
-| 10 | `the_http_door_answers_a_user` | "Can I talk to it over HTTP? Is the door locked?" | `/health` is public, every other route needs the token, `Authorization: Bearer` works, and the wrong method, route, content type, body and origin are refused with the right code | 200 / 401 / 403 / 404 / 405 / 415 |
-| 11 | `an_http_request_becomes_a_ticket_a_report_and_a_reply` | "I posted a request to the door. Did it do the work?" | the door hands back the ticket, the daemon runs the work in its pass, and the reply is delivered once to the outbox | the JSON body; the report row; the outbox line |
-| 12 | `work_survives_a_crash` | "The host died with work in flight." | after a `SIGKILL` the ticket, the report and the reply are all still there, the reply was delivered once, and the restarted daemon takes over the store | the row counts before and after; the outbox; `doctor --strict` |
+| 10 | `the_http_door_answers_a_user` | "Can I talk to it over HTTP? Is the door locked?" | `/health` is the only public door; `/status`, `/tickets` and `/memory` answer 401 without the token and 200 with it; `Authorization: Bearer` works, and the wrong method, route, content type, body and origin are refused with the right code | 200 / 401 / 403 / 404 / 405 / 415 |
+| 11 | `an_http_request_becomes_a_ticket_a_report_and_a_reply` | "I posted a request to the door. Did it do the work?" | the door hands back the ticket, the daemon runs the work in its pass, and the reply is delivered to the outbox exactly once | the JSON body; the report row; one outbox line |
+| 12 | `completed_work_survives_a_daemon_kill` | "The host died with the store open." | after a `SIGKILL` the committed ticket, report and reply are all still there, the reply was delivered once, and the restarted daemon takes over the store | the row counts before and after; the outbox; `doctor --strict` |
 | 13 | `the_aar_and_the_handoff_write_what_the_operator_needs` | "What did I learn? Where is the state I left?" | `aar` writes `AAR.md` and `LESSONS.md`, `handoff` writes `HANDOFF.md`, and `handoff --check` says it is fresh | the printed lines; the files on disk |
 | 14 | `the_cli_refuses_bad_input` | "I typed it wrong." | `note`, `recall`, `ask`, `poll` and an unknown command fail with a line that says what was missing | the exit code; the message |
 
@@ -79,50 +79,71 @@ a person asks for it.
 
 ### The rules
 
-- **No mock, anywhere.** The brain spec must not be `mock`; the store must
-  hold the real spec; `RUSHD_MOCK_STEPS` is removed from the environment of
-  every command. A real run cannot quietly degrade into a scripted one.
-- **Only the product's own surface.** No library calls, no internals, no rows
-  written by hand.
+- **No mock, anywhere.** The brain spec must not be `mock` — not in
+  `RUSHD_E2E_BRAIN`, not in `RUSHD_BRAIN`, not as a silent fall-through — and
+  the store must hold the real spec. The scripted steps are removed from the
+  environment of every command, and so are the hidden overrides:
+  `RUSHD_BRAIN_CMD` (a brain command from the environment could answer
+  instead of the provider) and the provider base URLs (a local server could
+  pretend to be the provider). A spec with a custom endpoint (`…@…`) is
+  refused for the same reason. A real run cannot quietly degrade into a
+  scripted one.
+- **Only the product's own surface.** The command line, the HTTP door, the
+  daemon, the files the product writes. The assertions read what the product
+  prints: `rushd brain`, `rushd config`, `rushd ask`, `rushd status`,
+  `rushd doctor --strict`, `rushd recall`, the outbox the channel writes and
+  the work the worker did. No library calls, no internals, no rows written by
+  hand. The store is read in two places only: to print the model's turns in
+  the transcript, and to explain a failure.
 - **Assertions are about the system, never about the model's wording.** What
   the model says changes; what the product does with it must not. The
-  scenarios ask for `kind=ready`, so the reply path is deterministic.
-- **The cost is bounded.** `MAX_TURNS 8` — a careful worker needs five turns
-  (look, write, read it back, finish) and four cut it off before `finish` —
-  and every wait has a deadline.
+  scenarios ask for `kind=ready`, so the reply path is deterministic, and the
+  outcome is read from the product's own words — `[result]` for a ready
+  report, `[attention]` for anything else.
+- **The cost and the time are bounded.** `MAX_TURNS 8` — a careful worker
+  needs five turns (look, write, read it back, finish) and four cut it off
+  before `finish`. Every command has a deadline (60 s local, 240 s for one
+  provider call, 600 s for a work chain) and the runner has a watchdog
+  (`RUSHD_E2E_MAX_SECONDS`, one hour by default) for the case where the
+  harness itself hangs.
 
 ### The scenarios
 
 | # | Scenario | What it proves |
 |---|---|---|
 | 1 | `the_brain_answers_a_step` | the provider answers a step the kernel can act on: the tool on its own line, the arguments as one JSON object |
-| 2 | `a_request_is_answered_end_to_end` | `ask` → ticket → the model's report (`ready`) → the answer delivered to the outbox → `doctor --strict` green |
-| 3 | `the_door_answers_a_real_request` | `POST /trigger` → the daemon does the work with the real brain → the reply is delivered |
-| 4 | `the_worker_uses_its_tools` | the model uses the tools it was given: it writes `hello.txt` in its ticket directory and reads it back before it finishes |
-| 5 | `the_store_is_healthy_after_real_work` | after real work the doctor is green, no effect failed, no problem is open, and the operator's `aar` still works |
+| 2 | `a_request_is_answered_end_to_end` | `ask` → ticket → the model's report (`ready`, printed as `[result]`) → the ticket waits for the person → `doctor --strict` green and `status` shows no failed effect and no open problem |
+| 3 | `the_door_answers_a_real_request` | `POST /trigger` → the daemon does the work with the real brain → the answer is delivered to the channel exactly once, for that ticket |
+| 4 | `the_worker_uses_its_tools` | the model uses the tools it was given: it writes `hello.txt` in its ticket directory, and the file it wrote is the effect that is checked |
+| 5 | `the_store_is_healthy_after_real_work` | after real work the doctor is green, no effect failed, no problem is open, the kernel noted the ticket, and the operator's `aar` still works |
 
 ### A real run, from the outside
 
 ```
-$ rushd ask write a file named hello.txt in your working directory containing the word hello, then finish with kind=ready
-  ticket 8c816cc936df59f67b5fe125
+$ rushd ask write a file named hello.txt in your working directory containing the word hello, then finish with kind=ready (bounded)
+  ticket c228a1a81a343b7cdc9d956f
   [acknowledgement] On it: write a file named hello.txt in your working directory conta…
-  [result] Created hello.txt in the working directory containing the word hello, then verified its contents by reading it back.
+  [result] Created hello.txt in the working directory containing the word hello, and verified it by reading the file back.
   stage: person/review
+the model wrote $RUSHD_HOME/work/tkt_c228a1a81a343b7cdc9d956f/hello.txt (5 bytes)
 the worker used 6 model turn(s)
 ```
 
 ### What it costs, and what it does not cover
 
-Measured on 2026-12-05 against `nvidia` (`nvidia:minimaxai/minimax-m3.1-flash`):
-the five scenarios took 75–128 s over three runs, the workers used 9 turns in
-total (1 for a plain ask, 6 for the tool scenario), and a provider call took
-4–12 s. That is about 14 calls per run; `MAX_TURNS` is the hard stop.
+Measured on 2026-12-05 and 2026-12-06 against `nvidia`
+(`nvidia:minimaxai/minimax-m3.1-flash`): the five scenarios took 75–185 s over
+four runs, a provider call took 4–12 s, a plain ask used one worker turn and
+the tool scenario four to six (the model checks as much as it thinks it must).
+A request costs one assessment call plus the worker's turns, and the probe
+costs one call: about 12–15 calls for the five scenarios, and `MAX_TURNS` is
+the hard stop on the worker's share.
 
 | Limit | Why |
 |---|---|
-| The `cli:` brain adapter has no timeout | a hung CLI brain hangs the worker; the HTTP adapter caps its call at 180 s |
+| The `cli:` brain adapter has no timeout of its own | the suite's deadline is the only bound; a hung CLI brain is killed with its children, but the product itself will wait |
 | Ollama needs a chat model pulled | this machine has `nomic-embed-text` and `qwen3-coder:480b-cloud` only — neither answers a chat turn |
+| A local provider is trusted, not proven | the suite refuses a custom endpoint, but a local server that answers like a provider is the operator's own setup |
 | The model's wording is never asserted | the suite proves the product's handling, not the model's quality |
 | Not in the gate, not in CI | it costs money and is not deterministic; `scripts/e2e-real.sh` is the operator's call |
 
@@ -167,8 +188,9 @@ $ rushd serve
    touch the developer's real `~/.rushd`.
 3. **Drive the binary.** `home.ok(&["ask", "…"])` runs a command that must
    succeed and returns what it printed; `home.run(&["…"])` is for commands that
-   must fail; `home.bounded(&["serve"], 20)` is for a process that may not
-   return on its own.
+   must fail; `home.bounded_ok(&["ask", "…"], 600)` is for a command that talks
+   to a provider and must finish anyway; `home.bounded(&["serve"], 20)` is for
+   a process that may not return on its own.
 4. **Assert on what the user sees**: the printed text and the exit code. Read
    the store only for what the user cannot see on screen (`home.count(...)`).
 5. **Wait by polling.** `wait_until(deadline, || condition)` ends when the
@@ -189,7 +211,11 @@ $ rushd serve
   other's state.
 - **No test depends on another test.** Each scenario is the whole story.
 - **Waits are polls with a deadline.** Nothing sleeps and hopes.
-- **Every daemon is killed.** No test leaves a process behind.
+- **Every daemon is killed.** No test leaves a process behind, and a command
+  that is killed takes its children with it.
+- **A broken query is a broken test.** `home.count(...)` and `home.text(...)`
+  fail loudly on a broken query: an expected-zero assertion must not be able
+  to pass because the SQL was wrong.
 - **Ports are retried.** A port can be taken between choosing it and binding
   it, so opening the door is retried before the test gives up.
 - **Assertions are on output, not on internals.** The suite is allowed to
@@ -217,4 +243,4 @@ $ rushd serve
 - Last verified: 2026-12-05 — `./scripts/e2e.sh --serial`: 14 passed, 0
   failed; six consecutive runs (five parallel, one serial) green; the full
   gate green. `./scripts/e2e-real.sh` against `nvidia`: 5 passed, 0 failed
-  (75–128 s, about 14 provider calls).
+  (75–185 s, about 12–15 provider calls).

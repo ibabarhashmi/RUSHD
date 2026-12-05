@@ -82,6 +82,21 @@ impl Home {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The hidden overrides: a brain command from the environment could
+        // answer instead of the provider, and a base URL could point the
+        // provider at something local that pretends to be it.  A test must
+        // not inherit either.
+        for key in [
+            "RUSHD_BRAIN_CMD",
+            "OPENAI_BASE_URL",
+            "OLLAMA_BASE_URL",
+            "LOCAL_BASE_URL",
+            "NVIDIA_BASE_URL",
+            "GEMINI_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+        ] {
+            c.env_remove(key);
+        }
         match &self.brain {
             Brain::Mock => {
                 c.env("RUSHD_BRAIN", "mock");
@@ -141,9 +156,10 @@ impl Home {
         let err = File::create(&err_path).expect("the error file");
         let mut cmd = self.command(args);
         cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-        let mut child = cmd.spawn().expect("rushd runs");
+        let mut child = spawn_group(&mut cmd);
         let deadline = Instant::now() + Duration::from_secs(secs);
         let mut code = None;
+        let mut wait_error = false;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -151,23 +167,29 @@ impl Home {
                     break;
                 }
                 Ok(None) => {}
-                Err(_) => break,
+                Err(_) => {
+                    wait_error = true;
+                    break;
+                }
             }
             if Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let timed_out = code.is_none();
-        if timed_out {
-            let _ = child.kill();
-            let _ = child.wait();
+        let timed_out = code.is_none() && !wait_error;
+        if code.is_none() {
+            // The child and everything it started: a `cli:` brain is a
+            // grandchild, and killing only the direct child would leave it
+            // running and spending money.
+            kill_group(&mut child);
         }
         let bounded = Bounded {
             code,
             stdout: std::fs::read_to_string(&out_path).unwrap_or_default(),
             stderr: std::fs::read_to_string(&err_path).unwrap_or_default(),
             timed_out,
+            wait_error,
         };
         println!("$ rushd {} (bounded)", args.join(" "));
         for line in bounded.stdout.lines() {
@@ -179,6 +201,32 @@ impl Home {
         bounded
     }
 
+    /// Run a command that must finish, and give it a deadline.  A real
+    /// provider can be slow; a hung one must not hang the suite.
+    pub fn bounded_ok(&self, args: &[&str], secs: u64) -> String {
+        let out = self.bounded(args, secs);
+        assert!(
+            !out.timed_out,
+            "rushd {:?} did not finish in {}s:\n{}{}",
+            args, secs, out.stdout, out.stderr
+        );
+        assert!(
+            !out.wait_error,
+            "rushd {:?} could not be waited for:\n{}{}",
+            args, out.stdout, out.stderr
+        );
+        assert_eq!(
+            out.code,
+            Some(0),
+            "rushd {:?} failed ({}):\n{}{}",
+            args,
+            out.code.unwrap_or(-1),
+            out.stdout,
+            out.stderr
+        );
+        out.stdout
+    }
+
     /// Start the daemon.  Its output goes to a file in the scratch home.
     pub fn serve(&self, extra: &[&str]) -> Daemon {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -188,11 +236,8 @@ impl Home {
         let mut args: Vec<&str> = vec!["serve"];
         args.extend_from_slice(extra);
         let mut cmd = self.command(&args);
-        let child = cmd
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err))
-            .spawn()
-            .expect("the daemon starts");
+        cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+        let child = spawn_group(&mut cmd);
         Daemon { child, log }
     }
 
@@ -200,16 +245,24 @@ impl Home {
         Connection::open(self.dir.join("rushd.db")).expect("the store opens")
     }
 
-    /// Count the rows a user can inspect in the store.
+    /// Count the rows a user can inspect in the store.  A broken query is a
+    /// broken test, never a zero: an expected-zero assertion must not be able
+    /// to pass because the SQL was wrong.
     pub fn count(&self, sql: &str) -> i64 {
-        self.conn().query_row(sql, [], |r| r.get(0)).unwrap_or(0)
+        match self.conn().query_row(sql, [], |r| r.get(0)) {
+            Ok(v) => v,
+            Err(e) => panic!("the count query failed ({}): {}", e, sql),
+        }
     }
 
-    /// Read one value out of the store.
+    /// Read one value out of the store.  No row means an empty value; any
+    /// other failure is a broken query and must say so.
     pub fn text(&self, sql: &str) -> String {
-        self.conn()
-            .query_row(sql, [], |r| r.get(0))
-            .unwrap_or_default()
+        match self.conn().query_row(sql, [], |r| r.get(0)) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => String::new(),
+            Err(e) => panic!("the query failed ({}): {}", e, sql),
+        }
     }
 
     /// Put a raw value in a kv row — the way a corrupt row looks on disk.
@@ -226,6 +279,14 @@ impl Home {
         self.conn()
             .execute("DELETE FROM kv WHERE k=?1", [key])
             .expect("the row is deleted");
+    }
+
+    /// Count the rows with one key.  The key is a path, so it is bound, not
+    /// pasted into the SQL.
+    pub fn kv_count(&self, key: &str) -> i64 {
+        self.conn()
+            .query_row("SELECT COUNT(*) FROM kv WHERE k=?1", [key], |r| r.get(0))
+            .expect("the count query")
     }
 
     fn show(&self, args: &[&str], out: &Output) {
@@ -251,6 +312,38 @@ pub struct Bounded {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    /// The command could not be waited for: neither an answer nor a timeout.
+    pub wait_error: bool,
+}
+
+/// Spawn the child.  It stays in the test's process group, so a harness
+/// that kills the group takes the daemon with it.
+fn spawn_group(cmd: &mut Command) -> Child {
+    cmd.spawn().expect("rushd runs")
+}
+
+/// Kill the child and everything it started.  A brain adapter may start a
+/// grandchild — a `cli:` harness, a `curl` — and killing only the direct
+/// child would leave it running and spending money.
+fn kill_group(child: &mut Child) {
+    let pid = child.id().to_string();
+    // The grandchildren first, then the child, then whatever it left.
+    let _ = Command::new("pkill")
+        .arg("-KILL")
+        .arg("-P")
+        .arg(&pid)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = Command::new("pkill")
+        .arg("-KILL")
+        .arg("-P")
+        .arg(&pid)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// A running daemon.  Dropping it kills the daemon.
@@ -262,8 +355,7 @@ pub struct Daemon {
 impl Daemon {
     /// `SIGKILL`: the crash a user really gets.
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_group(&mut self.child);
     }
 
     pub fn log(&self) -> String {
