@@ -76,8 +76,23 @@ const HANDLED: &[(&str, usize)] = &[("src/doctor.rs", 2), ("src/loops.rs", 1)];
 /// name it.
 const COMPUTED_KEY: &str = "<computed>";
 
+/// The readers that live in `store.rs`: the audited way to read the kv table.
+///
+/// Their query is the one query the SQL scan allows; a wrapper that reads the
+/// value column behind them is still caught.
+const CANONICAL_READERS: &[&str] = &[
+    "kv_get",
+    "kv_get_strict",
+    "kv_get_i64_strict",
+    "kv_get_u64_strict",
+];
+
 /// The methods that throw a `Result`'s error away.  A chain that ends in one
 /// of them has lost the error, whatever follows it.
+///
+/// `or` and `or_else` are here because they take the *other* result when the
+/// first one is an error: `reader(...).or(Ok(0))?` propagates a value the
+/// reader never produced.
 const FOLDING_METHODS: &[&str] = &[
     "ok",
     "unwrap",
@@ -89,7 +104,10 @@ const FOLDING_METHODS: &[&str] = &[
     "is_err",
     "err",
     "flatten",
+    "or",
     "or_else",
+    "map_or",
+    "map_or_else",
 ];
 
 // ---------------------------------------------------------------- masking
@@ -131,7 +149,14 @@ fn mask_code(text: &str, blank_strings: bool) -> String {
             }
             b'r' if raw_string_at(bytes, i) => {
                 let (end, _) = raw_string_end(bytes, i);
-                out[i..end].fill(b' ');
+                if blank_strings {
+                    // The newlines stay: the line numbers must not move.
+                    for byte in out.iter_mut().take(end).skip(i) {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                }
                 i = end;
             }
             b'"' => {
@@ -542,33 +567,6 @@ fn string_literals(text: &str) -> Vec<String> {
     out
 }
 
-/// The arguments of the call that starts at `offset`.
-fn call_args(masked: &str, offset: usize, limit: usize) -> Option<&str> {
-    let bytes = masked.as_bytes();
-    let mut i = offset;
-    while i < limit && bytes[i] != b'(' {
-        i += 1;
-    }
-    if i >= limit {
-        return None;
-    }
-    let end = call_end(masked, offset, limit)?;
-    let mut depth = 0;
-    for j in i..end {
-        match bytes[j] {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&masked[i + 1..j]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// A lenient kv read: which key it reads.
 struct LenientSite {
     keys: Vec<String>,
@@ -589,32 +587,85 @@ fn lenient_read_sites(text: &str) -> Vec<LenientSite> {
         let (name, end) = identifier_at(&masked, start);
         let is_definition = masked[..start].trim_end().ends_with("fn");
         if !name.ends_with("_strict") && !is_definition {
-            // The key is what the call reads, so the literals come from the
-            // arguments and not from the whole statement.  A read whose key
-            // is computed is still a read, so it is marked as one.
+            // The key is what the call reads, so the pin is the key argument
+            // and not every literal in the call.
             let to = statement_end(&masked, start);
-            let keys = match call_args(&masked, start, to) {
-                Some(args) => {
-                    let literals = string_literals(&text[range_of(&masked, args)]);
-                    if literals.is_empty() {
-                        vec![COMPUTED_KEY.to_string()]
-                    } else {
-                        literals
-                    }
-                }
-                None => vec![COMPUTED_KEY.to_string()],
-            };
-            sites.push(LenientSite { keys });
+            let key = key_pin(&masked, text, start, to);
+            sites.push(LenientSite { keys: vec![key] });
         }
         at = end.max(start + 1);
     }
     sites
 }
 
-/// The byte range of a slice of the masked text, as a range into the original.
-fn range_of(masked: &str, slice: &str) -> std::ops::Range<usize> {
-    let start = slice.as_ptr() as usize - masked.as_ptr() as usize;
-    start..start + slice.len()
+/// The byte ranges of the arguments of a call, in the masked text.
+fn call_arg_ranges(masked: &str, offset: usize, limit: usize) -> Vec<std::ops::Range<usize>> {
+    let bytes = masked.as_bytes();
+    let mut i = offset;
+    while i < limit && bytes[i] != b'(' {
+        i += 1;
+    }
+    if i >= limit {
+        return Vec::new();
+    }
+    let Some(end) = call_end(masked, offset, limit) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    let mut depth = 0i32;
+    let mut start = i + 1;
+    let mut j = i + 1;
+    while j < end.saturating_sub(1) {
+        match bytes[j] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                ranges.push(start..j);
+                start = j + 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if start < end.saturating_sub(1) {
+        ranges.push(start..end.saturating_sub(1));
+    }
+    ranges
+}
+
+/// The key a lenient read may touch.
+///
+/// The key is the second argument of the reader, and it must name itself: a
+/// literal, or a `format!` whose format string is a literal.  A key that is
+/// built from anything else is `<computed>`, and a computed key is not
+/// allowed: the allowlist has to name the row, and a key that comes from
+/// somewhere else names no row at all.
+fn key_pin(masked: &str, original: &str, start: usize, limit: usize) -> String {
+    let ranges = call_arg_ranges(masked, start, limit);
+    let Some(key_range) = ranges.get(1) else {
+        return COMPUTED_KEY.to_string();
+    };
+    let raw = original[key_range.clone()].trim();
+    let raw = raw.strip_prefix('&').unwrap_or(raw).trim();
+    // A plain literal.
+    if raw.starts_with('"') {
+        let literals = string_literals(raw);
+        if literals.len() == 1 && raw.matches('"').count() == 2 {
+            return literals[0].clone();
+        }
+        return COMPUTED_KEY.to_string();
+    }
+    // `format!("…")`: the format string names the family of keys.
+    if let Some(rest) = raw.strip_prefix("format!(") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            let first = inner.split(',').next().unwrap_or("").trim();
+            let literals = string_literals(first);
+            if literals.len() == 1 && first.matches('"').count() == 2 {
+                return literals[0].clone();
+            }
+        }
+    }
+    COMPUTED_KEY.to_string()
 }
 
 /// True when the reader is the subject of a `match`: `match store::kv_get(…)`.
@@ -709,9 +760,13 @@ fn closure_position_ok(masked: &str, offset: usize) -> bool {
 ///
 /// The list may hold any type (`|x: fn(u8) -> u8|`), but it may not hold
 /// the punctuation of an expression: a parameter list is not a statement.
+/// An empty list is a parameter list: `| |` is a closure with no parameters.
 fn params_are_param_like(params: &str) -> bool {
-    !params.trim().is_empty()
-        && !params.contains(';')
+    let params = params.trim();
+    if params.is_empty() {
+        return true;
+    }
+    !params.contains(';')
         && !params.contains('{')
         && !params.contains('}')
         && !params.contains('=')
@@ -827,6 +882,48 @@ fn inside_closure_body(masked: &str, offset: usize) -> bool {
         .any(|(start, end)| offset >= *start && offset < *end)
 }
 
+/// The bodies of the async blocks in the text, as byte ranges.
+///
+/// A `?` inside an async block leaves the block, not the function that owns
+/// it, so a strict read inside an async block cannot propagate its error to
+/// the caller.
+fn async_block_ranges(masked: &str) -> Vec<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while let Some(found) = masked[i..].find("async") {
+        let at = i + found;
+        i = at + "async".len();
+        if !is_word_at(masked, at, "async") {
+            continue;
+        }
+        let mut j = at + "async".len();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // `async move { ... }`.
+        if masked[j..].starts_with("move") && is_word_at(masked, j, "move") {
+            j += "move".len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+        }
+        if j < bytes.len() && bytes[j] == b'{' {
+            if let Some(end) = block_end(masked, j) {
+                ranges.push((j, end));
+            }
+        }
+    }
+    ranges
+}
+
+/// True when the offset sits inside an async block.
+fn inside_async_block(masked: &str, offset: usize) -> bool {
+    async_block_ranges(masked)
+        .iter()
+        .any(|(start, end)| offset >= *start && offset < *end)
+}
+
 // -------------------------------------------------------------- the chain
 
 /// What the method chain after a call does with the error.
@@ -896,6 +993,25 @@ fn chain_propagates(tail: &str) -> Chain {
 
 // --------------------------------------------------------------- markers
 
+/// True when a function starts between two offsets.
+///
+/// The keyword is looked for as a word, so `fn\nname()` and `fn\tname()` are
+/// boundaries too: the function boundary is not a spelling.
+fn has_fn_between(masked: &str, from: usize, to: usize) -> bool {
+    let mut at = from;
+    while at < to {
+        let Some(found) = masked[at..to].find("fn") else {
+            return false;
+        };
+        let start = at + found;
+        if is_word_at(masked, start, "fn") {
+            return true;
+        }
+        at = start + 2;
+    }
+    false
+}
+
 /// A marker in the source: where it is, and whether it carries a reason.
 struct Marker {
     offset: usize,
@@ -959,7 +1075,7 @@ fn marker_claims(masked: &str, reads: &[usize], markers: &[Marker]) -> HashMap<u
                         && !markers
                             .iter()
                             .any(|m| m.offset > marker.offset && m.offset < *r)
-                        && !masked[marker.offset..*r].contains("fn ")
+                        && !has_fn_between(masked, marker.offset, *r)
                 })
         } else {
             // Two reads on the marker line: the marker is ambiguous, so it
@@ -978,36 +1094,74 @@ fn marker_claims(masked: &str, reads: &[usize], markers: &[Marker]) -> HashMap<u
 
 /// The offsets of the strict reads in the text.
 ///
-/// The readers are found by shape: any name `kv_get…_strict` is a strict
-/// read, so a new reader cannot slip past a list of names.
-fn strict_read_offsets(masked: &str) -> Vec<usize> {
+/// The readers are found by shape: any name ending in `_strict` is a strict
+/// read, so a new reader cannot slip past a list of names.  A function that
+/// wraps a strict read must carry the same suffix, so its call sites are
+/// checked too: a wrapper that folds the error at its call site is the same
+/// hole as folding it at the read.
+fn strict_sites(masked: &str) -> Vec<usize> {
     let mut reads = Vec::new();
     let mut at = 0;
-    while let Some(found) = masked[at..].find("kv_get") {
-        let start = at + found;
-        let (name, end) = identifier_at(masked, start);
+    while let Some(found) = masked[at..].find("_strict") {
+        let end = at + found + "_strict".len();
+        // Walk back to the start of the identifier.
+        let mut start = at + found;
+        while start > 0 && is_ident(masked.as_bytes()[start - 1]) {
+            start -= 1;
+        }
+        let (name, _) = identifier_at(masked, start);
         let is_definition = masked[..start].trim_end().ends_with("fn");
         if name.ends_with("_strict") && !is_definition {
             reads.push(start);
         }
-        at = end.max(start + 1);
+        at = end;
     }
     reads.sort_unstable();
+    reads.dedup();
     reads
 }
 
 /// The body of the `Err` arm of a match, if the call is the subject of the
 /// match.
+///
+/// The arm must be the match's *own* arm: an `Err` pattern nested in another
+/// arm's body belongs to that body's match, not to this one.  Picking the
+/// first `Err` in the block would read a nested match as if it were this
+/// match's arm.
 fn err_arm_body(masked: &str, call: usize, end: usize) -> Option<&str> {
     let block = block_end(masked, call).unwrap_or(end);
     let arm = &masked[call..block];
-    let err = arm.find("Err(")?;
-    // The arm body starts after the `=>` that follows the pattern.
-    let bind_end = arm[err..].find(')')? + err;
-    let arrow = arm[bind_end..].find("=>")? + bind_end + 2;
-    let body = &arm[arrow..];
-    let body_end = body.find(',').unwrap_or(body.len());
-    Some(body[..body_end].trim())
+    let open = arm.find('{')?;
+    let body = &arm[open + 1..];
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut arm_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                if let Some(found) = err_arm_of(&body[arm_start..i]) {
+                    return Some(found);
+                }
+                arm_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    err_arm_of(&body[arm_start..])
+}
+
+/// The body of one arm, if the arm's pattern is an `Err`.
+fn err_arm_of(arm: &str) -> Option<&str> {
+    let arrow = arm.find("=>")?;
+    let pattern = arm[..arrow].trim();
+    if !pattern.starts_with("Err") {
+        return None;
+    }
+    Some(arm[arrow + 2..].trim())
 }
 
 /// True when an arm hands the error back.
@@ -1056,7 +1210,13 @@ fn strict_error_is_handled(masked: &str, offset: usize, marked: bool) -> bool {
     // The error is propagated with `?`.  This wins over the match shape:
     // `match kv_get_strict(conn, k)? { … }` propagates the error and then
     // matches the value.
-    if chain_propagates(tail) == Chain::Propagates && !inside_closure_body(masked, offset) {
+    //
+    // A `?` that only leaves a closure or an async block does not propagate:
+    // it leaves that block, and the caller of the block never sees the error.
+    if chain_propagates(tail) == Chain::Propagates
+        && !inside_closure_body(masked, offset)
+        && !inside_async_block(masked, offset)
+    {
         return true;
     }
     // The error is handled by a match arm that hands it back.
@@ -1095,7 +1255,7 @@ fn strict_error_is_handled(masked: &str, offset: usize, marked: bool) -> bool {
 /// Every strict read in the file whose error is not handled.
 fn unhandled_strict_reads(text: &str) -> Vec<(usize, String)> {
     let masked = masked_code(text);
-    let reads = strict_read_offsets(&masked);
+    let reads = strict_sites(&masked);
     let markers = marker_occurrences(text);
     let claims = marker_claims(&masked, &reads, &markers);
     let mut offenders: Vec<(usize, String)> = Vec::new();
@@ -1110,6 +1270,214 @@ fn unhandled_strict_reads(text: &str) -> Vec<(usize, String)> {
     }
     offenders.sort_by_key(|(offset, _)| *offset);
     offenders
+}
+
+// --------------------------------------------------- the value handoff
+
+/// A named function in the text.
+struct FnDef {
+    name: String,
+    /// The offset of the body's opening brace.
+    body_start: usize,
+    /// The offset just past the body's closing brace.
+    body_end: usize,
+}
+
+/// The named functions in the text.
+///
+/// The body is the block after the name: a function's own block, so a nested
+/// function is found on its own.
+fn fn_definitions(masked: &str) -> Vec<FnDef> {
+    let bytes = masked.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(found) = masked[i..].find("fn") {
+        let at = i + found;
+        i = at + 2;
+        if !is_word_at(masked, at, "fn") {
+            continue;
+        }
+        let mut j = at + 2;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // A generic parameter list comes before the name.
+        if j < bytes.len() && bytes[j] == b'<' {
+            let mut depth = 0i32;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+        }
+        let (name, after) = identifier_at(masked, j);
+        if name.is_empty() {
+            continue;
+        }
+        let Some(brace) = masked[after..].find('{').map(|p| after + p) else {
+            continue;
+        };
+        let Some(end) = block_end(masked, brace) else {
+            continue;
+        };
+        out.push(FnDef {
+            name: name.to_string(),
+            body_start: brace,
+            body_end: end,
+        });
+    }
+    out
+}
+
+/// The name a strict read is bound to, if it is bound to a plain name.
+fn binding_name(masked: &str, site: usize) -> Option<String> {
+    let start = statement_start(masked, site);
+    let prefix = masked[start..site].trim_start();
+    let rest = prefix.strip_prefix("let ")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let after = rest[name.len()..].trim_start();
+    // A plain binding: the name is followed by `=` or by a type and then `=`.
+    // A pattern (`let Ok(v) = …`) is not a plain binding.
+    let next = after.chars().next();
+    if !matches!(next, Some('=') | Some(':')) {
+        return None;
+    }
+    if next == Some(':') && !after.contains('=') {
+        return None;
+    }
+    Some(name)
+}
+
+/// The tail expression of a function body: what the function hands back.
+///
+/// The tail is what follows the last statement.  A block statement at the
+/// end (`for … { }`) is not the tail: the expression after it is.
+fn fn_tail(masked: &str, body_start: usize, body_end: usize) -> std::ops::Range<usize> {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut last_semi = body_start;
+    let mut last_block = body_start;
+    let mut i = body_start;
+    while i < body_end {
+        match bytes[i] {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => {
+                if depth == 1 && bytes[i] == b'}' && i + 1 < body_end {
+                    // A block that ends the body: the tail is after it.  The
+                    // body's own closing brace is not one of them.
+                    last_block = i;
+                }
+                depth -= 1;
+            }
+            b';' if depth == 1 => last_semi = i,
+            _ => {}
+        }
+        i += 1;
+    }
+    // The body ends with its closing brace; the tail is what is before it.
+    let end = body_end.saturating_sub(1);
+    let start = (last_semi.max(last_block) + 1).min(end);
+    start..end
+}
+
+/// True when the tail hands the value over unchanged.
+///
+/// A function that returns the value it read gives its caller a value beside
+/// an error, and the caller can keep the value and drop the error: that is
+/// the silent reset this decision removes.  A function that *uses* the value
+/// (`.is_some()`, a parse, a comparison) returns something else, and the
+/// caller cannot keep the row it never got.
+fn is_plain_handoff(tail: &str, value: &str) -> bool {
+    // The `?` is the propagation marker, not part of the value.
+    let t = tail.trim().replace('?', "");
+    let v = value.trim().replace('?', "");
+    if ends_with_value(&t, &v) {
+        return true;
+    }
+    for (open, close) in [
+        ("Ok(", ")"),
+        ("Some(", ")"),
+        ("Ok(Some(", "))"),
+        ("Result::Ok(", ")"),
+    ] {
+        if let Some(inner) = t.strip_prefix(open) {
+            if let Some(inner) = inner.strip_suffix(close) {
+                if ends_with_value(inner.trim(), &v) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when the text is the value, with only a path in front of it.
+fn ends_with_value(text: &str, value: &str) -> bool {
+    if text == value {
+        return true;
+    }
+    if !text.ends_with(value) {
+        return false;
+    }
+    let before = &text[..text.len() - value.len()];
+    before.is_empty() || before.ends_with(':')
+}
+
+/// Every strict read whose value is handed to the caller.
+///
+/// A function that wraps a strict read must be strict-named, so its call
+/// sites are checked too: a wrapper that folds the error at its call site is
+/// the same hole as folding it at the read.
+fn value_handoffs(text: &str) -> Vec<(usize, String)> {
+    let masked = masked_code(text);
+    let mut out = Vec::new();
+    for def in fn_definitions(&masked) {
+        if def.name.ends_with("_strict") {
+            continue;
+        }
+        let tail = fn_tail(&masked, def.body_start, def.body_end);
+        let tail_text = &masked[tail.clone()];
+        for site in strict_sites(&masked) {
+            if site < def.body_start || site >= def.body_end {
+                continue;
+            }
+            // The value the read produces: the name it is bound to, or the
+            // call itself when it is not bound.
+            let value = match binding_name(&masked, site) {
+                Some(name) => name,
+                None => {
+                    let end = statement_end(&masked, site);
+                    match call_end(&masked, site, end) {
+                        Some(call) => masked[site..call].trim().to_string(),
+                        None => continue,
+                    }
+                }
+            };
+            if is_plain_handoff(tail_text, &value) {
+                out.push((site, format!("{} returns the value it read", def.name)));
+            }
+        }
+    }
+    out.sort_by_key(|(offset, _)| *offset);
+    out
 }
 
 // ------------------------------------------------------------ the SQL scan
@@ -1154,7 +1522,10 @@ fn normalize_sql(text: &str) -> String {
         }
     }
     let text = String::from_utf8(out).unwrap_or(lower);
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A qualified name may be written with spaces around the dot
+    // (`main . kv` is valid SQL), so the spaces go.
+    text.replace(" .", ".").replace(". ", ".")
 }
 
 /// True when the text names the value column `v`.
@@ -1191,51 +1562,87 @@ fn has_top_level_star(text: &str) -> bool {
 
 /// True when a select statement reads the value column of `kv`.
 fn select_reads_kv_value(statement: &str) -> bool {
+    let Some(select_at) = statement.find("select") else {
+        return false;
+    };
+    if !is_word_at(statement, select_at, "select") {
+        return false;
+    }
+    // The select list: from `select` to the first `from` at the top level.
+    let list_end = top_level_from(statement, select_at).unwrap_or(statement.len());
+    let list = &statement[select_at + "select".len()..list_end];
+    let reads_value = mentions_value_column(list) || has_top_level_star(list);
     // A select list built at runtime: the fragments are in the statement, so
     // the value column may be in one of them.
-    let first_list = match statement.find("select") {
-        Some(s) => &statement[s + "select".len()..],
-        None => "",
-    };
-    if first_list.contains("{}") && mentions_value_column(statement) {
+    if list.contains("{}") && mentions_value_column(statement) {
         return true;
     }
     let mut from_at = 0;
+    let mut saw_from = false;
     while let Some(found) = statement[from_at..].find("from") {
         let pos = from_at + found;
+        from_at = pos + "from".len();
         if !is_word_at(statement, pos, "from") {
-            from_at = pos + 1;
             continue;
         }
+        saw_from = true;
         let after = statement[pos + "from".len()..].trim_start();
         let name_end = after
             .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
             .unwrap_or(after.len());
         let table = &after[..name_end];
+        if table.is_empty() {
+            // The table is assembled at run time — the fragment stops at the
+            // `from` — so the value column may be the one that is read.
+            return true;
+        }
+        if table.contains("{}") {
+            // The table name is built at run time: it may be the kv table.
+            return reads_value || mentions_value_column(statement);
+        }
         if table == "kv" || table.ends_with(".kv") {
-            // The select list: from the last `select` before this `from`.
-            let list = match statement[..pos].rfind("select") {
-                Some(s) => &statement[s + "select".len()..pos],
-                None => "",
-            };
-            if mentions_value_column(list) || has_top_level_star(list) {
-                return true;
-            }
             // The rest of the statement: a where clause can read the value
             // column too.
-            if mentions_value_column(&after[name_end..]) {
+            if reads_value || mentions_value_column(&after[name_end..]) {
                 return true;
             }
         }
-        from_at = pos + "from".len();
+    }
+    if !saw_from && reads_value {
+        // A select with no table at all: the value column may be the one that
+        // is read.
+        return true;
     }
     false
 }
 
+/// The offset of the first `from` that belongs to the select, not to a
+/// sub-select in its list.
+fn top_level_from(statement: &str, from: usize) -> Option<usize> {
+    let bytes = statement.as_bytes();
+    let mut depth = 0i32;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'f' if depth == 0 && is_word_at(statement, i, "from") => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// True when the file reads the `v` column of `kv` without going through
 /// `store::kv_get`, which would be a lenient read the scan cannot see.
+///
+/// The canonical readers in `store.rs` are the one place the query may live;
+/// their bodies are masked before the scan, so a wrapper that reads the value
+/// column behind them is still caught.
 fn reads_kv_value_directly(text: &str) -> bool {
     let masked = mask_test_modules(&mask_code(text, false));
+    let masked = mask_canonical_readers(&masked);
     let sql = normalize_sql(&masked);
     let mut at = 0;
     while let Some(found) = sql[at..].find("select") {
@@ -1254,6 +1661,25 @@ fn reads_kv_value_directly(text: &str) -> bool {
         at = start + "select".len();
     }
     false
+}
+
+/// Blank out the bodies of the canonical readers.
+///
+/// The readers are the audited way to read the kv table; their query is the
+/// one query the scan allows.  Everything else in the file is scanned.
+fn mask_canonical_readers(masked: &str) -> String {
+    let mut out = masked.as_bytes().to_vec();
+    for def in fn_definitions(masked) {
+        if !CANONICAL_READERS.contains(&def.name.as_str()) {
+            continue;
+        }
+        for byte in out.iter_mut().take(def.body_end).skip(def.body_start) {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| masked.to_string())
 }
 
 fn line_of(text: &str, offset: usize) -> usize {
@@ -1308,6 +1734,11 @@ fn lenient_kv_reads_stay_inside_the_allowlist() {
          in ALLOWED with the reason it is safe.  A removed one must be deleted \
          from ALLOWED: the budget only tightens."
     );
+    assert!(
+        !ALLOWED.iter().any(|(_, keys)| keys.contains(&COMPUTED_KEY)),
+        "a computed key may not be allowlisted: the allowlist has to name the \
+         row, and a key that comes from somewhere else names no row at all"
+    );
 }
 
 #[test]
@@ -1324,6 +1755,14 @@ fn a_strict_kv_read_never_drops_its_error() {
                 file.display(),
                 line_of(&text, offset),
                 statement
+            ));
+        }
+        for (offset, what) in value_handoffs(&text) {
+            offenders.push(format!(
+                "{}:{}: {}",
+                file.display(),
+                line_of(&text, offset),
+                what
             ));
         }
     }
@@ -1367,7 +1806,7 @@ fn the_handled_reads_are_pinned() {
         // Every marker must cover a read: a marker that covers nothing is a
         // decision that does not do anything.
         let masked = masked_code(&text);
-        let reads = strict_read_offsets(&masked);
+        let reads = strict_sites(&masked);
         let claims = marker_claims(&masked, &reads, &markers);
         if claims.len() != markers.len() {
             faults.push(format!(
@@ -1474,6 +1913,82 @@ fn the_scanner_catches_a_discarded_strict_read() {
         "let Ok(v) = store::kv_get_u64_strict(conn, &key) else { return Ok(None); };",
         // a reader with a name the scan does not know is still a strict read
         "let v = store::kv_get_bool_strict(conn, \"k\").unwrap_or_default();",
+        // the error is replaced by another result and the question mark
+        // propagates that one
+        "let holder = store::kv_get_i64_strict(conn, \"instance.pid\").or(Ok(0))?;",
+        "let holder = store::kv_get_i64_strict(conn, \"instance.pid\").map_or(Ok(0), Ok)?;",
+        // a nested match hides the arm that throws the error away
+        "let holder = match store::kv_get_i64_strict(conn, \"instance.pid\") { Ok(v) => match other() { Err(e) => return Err(e), Ok(x) => x }, Err(_) => 0 };",
+        // the let-else answers with a default in one branch
+        "let Ok(holder) = store::kv_get_i64_strict(conn, \"instance.pid\") else { if condition { return Err(crate::Error::Msg(\"lost\".into())); } return Ok(0); };",
+    ];
+    for case in cases {
+        assert!(
+            !unhandled_strict_reads(case).is_empty(),
+            "the scanner missed: {case}"
+        );
+    }
+}
+
+#[test]
+fn the_scanner_catches_a_question_mark_that_only_leaves_an_async_block() {
+    // A `?` inside an async block leaves the block, not the function that
+    // owns it, so the error never reaches the caller.
+    let cases = [
+        "let _future = async { store::kv_get_i64_strict(conn, \"k\")?; Ok(()) };",
+        "let _future = async move { store::kv_get_i64_strict(conn, \"k\")?; Ok(()) };",
+        "let _future = async { let v = store::kv_get_i64_strict(conn, \"k\")?; Ok(v) };",
+    ];
+    for case in cases {
+        assert!(
+            !unhandled_strict_reads(case).is_empty(),
+            "the scanner missed: {case}"
+        );
+    }
+}
+
+#[test]
+fn the_scanner_catches_a_wrapper_that_hands_the_value_to_its_caller() {
+    // A function that returns the value it read gives its caller a value
+    // beside an error, and the caller can keep the value and drop the error.
+    let cases = [
+        // the read is bound and the binding is returned
+        "fn read_offset(conn: &Connection, k: &str) -> R<Option<u64>> { let v = store::kv_get_u64_strict(conn, k)?; Ok(v) }",
+        // the read is the tail expression
+        "fn read_offset(conn: &Connection, k: &str) -> R<Option<u64>> { store::kv_get_u64_strict(conn, k) }",
+        // the read is returned inside a wrapper
+        "fn read_offset(conn: &Connection, k: &str) -> R<Option<u64>> { Ok(store::kv_get_u64_strict(conn, k)?) }",
+    ];
+    for case in cases {
+        assert!(
+            !value_handoffs(case).is_empty(),
+            "the scanner missed: {case}"
+        );
+    }
+    // A function that propagates the error and returns something else is
+    // fine: the caller cannot keep a value it never got.
+    let fine = [
+        "fn claim(conn: &Connection) -> R<bool> { let holder = store::kv_get_i64_strict(conn, \"instance.pid\")?; Ok(holder.is_some()) }",
+        "fn check(conn: &Connection) -> R<bool> { store::kv_get_i64_strict(conn, \"instance.pid\").is_ok() }",
+        // A strict-named wrapper is checked at its call sites instead.
+        "fn read_offset_strict(conn: &Connection, k: &str) -> R<Option<u64>> { Ok(store::kv_get_u64_strict(conn, k)?) }",
+    ];
+    for case in fine {
+        assert!(
+            value_handoffs(case).is_empty(),
+            "the scanner flagged a sound function: {case}"
+        );
+    }
+}
+
+#[test]
+fn the_scanner_catches_a_strict_wrapper_that_folds_at_its_call_site() {
+    // A wrapper that folds the error at its call site is the same hole as
+    // folding it at the read, so a strict-named wrapper is a strict read.
+    let cases = [
+        "let offset = store::read_offset_strict(conn, &key).unwrap_or(None).unwrap_or(0) as usize;",
+        "let offset = store::read_offset_strict(conn, &key).ok().flatten().unwrap_or(0);",
+        "let offset = match store::read_offset_strict(conn, &key) { Ok(v) => v, Err(_) => 0 };",
     ];
     for case in cases {
         assert!(
@@ -1495,6 +2010,9 @@ fn the_scanner_catches_a_question_mark_that_only_leaves_a_closure() {
         "sink(|x: Result<(), E>| store::kv_get_i64_strict(conn, \"k\")?);",
         "sink(|x: fn(u8) -> u8| store::kv_get_i64_strict(conn, \"k\")?);",
         "let v = iter.map(|x| store::kv_get_i64_strict(conn, \"k\")?).collect();",
+        // a closure with no parameters is still a closure
+        "sink(| | { store::kv_get_i64_strict(conn, \"k\")?; Ok(()) });",
+        "sink(| | store::kv_get_i64_strict(conn, \"k\")?);",
     ];
     for case in cases {
         assert!(
@@ -1519,6 +2037,10 @@ fn the_scanner_refuses_a_marker_that_is_not_usable() {
         "let (a, b) = (store::kv_get_i64_strict(conn, \"a\")?, store::kv_get_i64_strict(conn, \"b\").unwrap() /* strict-read: handled: a reason */);",
         // a marker cannot reach into another function
         "fn a() { /* strict-read: handled: a reason */ }\nfn b() { let v = store::kv_get_i64_strict(conn, \"k\").unwrap(); }",
+        // the function boundary is not a spelling: `fn` and the name may be
+        // on different lines
+        "fn a() { /* strict-read: handled: a reason */ }\nfn\nb() { let v = store::kv_get_i64_strict(conn, \"k\").unwrap(); }",
+        "fn a() { /* strict-read: handled: a reason */ }\nfn\tb() { let v = store::kv_get_i64_strict(conn, \"k\").unwrap(); }",
     ];
     for case in cases {
         assert!(
@@ -1619,6 +2141,16 @@ fn the_scanner_pins_the_key_a_lenient_read_may_touch() {
     let sites = lenient_read_sites("let v = store::kv_get(conn, &format!(\"settings.{}\", k));");
     assert_eq!(sites.len(), 1);
     assert_eq!(sites[0].keys, vec!["settings.{}".to_string()]);
+    // A key that is built from something else names no row: it is computed,
+    // and a computed key may not be allowlisted.
+    let sites = lenient_read_sites(
+        "let get = |k: &str| crate::store::kv_get(conn, &if k.is_empty() { \"settings.{}\" } else { k });",
+    );
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].keys, vec![COMPUTED_KEY.to_string()]);
+    // A literal in the connection argument is not the key.
+    let sites = lenient_read_sites("let v = store::kv_get(conn, \"settings.RETENTION_DAYS\");");
+    assert_eq!(sites[0].keys, vec!["settings.RETENTION_DAYS".to_string()]);
 }
 
 #[test]
@@ -1645,6 +2177,12 @@ fn the_scanner_catches_a_direct_kv_value_read() {
         "conn.query_row(\"SELECT COUNT(*) FROM kv WHERE v IS NULL\", [], |r| r.get::<_, String>(0));",
         // or in a query built at runtime
         "conn.query_row(&format!(\"SELECT {} FROM {}\", \"v\", \"kv\"), [], |r| r.get::<_, String>(0));",
+        // the table name may be written with spaces around the dot
+        "conn.query_row(\"SELECT v FROM main . kv\", [], |r| r.get::<_, String>(0));",
+        // the table may be assembled at run time
+        "let sql = \"SELECT v FROM \"; let sql = format!(\"{sql}kv\"); conn.query_row(&sql, [], |r| r.get::<_, String>(0));",
+        // a raw string is a string
+        "conn.query_row(r#\"SELECT v FROM kv WHERE k='instance.pid'\"#, [], |r| r.get::<_, String>(0));",
     ];
     for case in cases {
         assert!(
@@ -1660,6 +2198,37 @@ fn the_scanner_catches_a_direct_kv_value_read() {
     assert!(!reads_kv_value_directly(
         "conn.query_row(\"SELECT COUNT(*) FROM kv\", [], |r| r.get::<_, i64>(0))"
     ));
+}
+
+#[test]
+fn the_scanner_catches_a_wrapper_that_reads_the_value_column_in_store_rs() {
+    // The canonical readers are the audited way to read the kv table, so
+    // their query is the one query the scan allows.  A wrapper in `store.rs`
+    // that reads the value column behind them is still a lenient read, so the
+    // scan catches it.
+    let text = r#"
+fn kv_get(conn: &Connection, k: &str) -> Option<Value> {
+    conn.query_row("SELECT v FROM kv WHERE k=?1", params![k], |r| r.get(0)).ok()
+}
+fn read_raw(conn: &Connection, k: &str) -> R<String> {
+    let v: String = conn.query_row("SELECT v FROM kv WHERE k=?1", params![k], |r| r.get(0))?;
+    Ok(v)
+}
+"#;
+    assert!(
+        reads_kv_value_directly(text),
+        "the scanner missed the wrapper that reads the value column"
+    );
+    // The canonical readers alone are fine: their query is the audited one.
+    let canonical = r#"
+fn kv_get(conn: &Connection, k: &str) -> Option<Value> {
+    conn.query_row("SELECT v FROM kv WHERE k=?1", params![k], |r| r.get(0)).ok()
+}
+"#;
+    assert!(
+        !reads_kv_value_directly(canonical),
+        "the scanner flagged the canonical reader"
+    );
 }
 
 #[test]
