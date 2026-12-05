@@ -346,3 +346,316 @@ gauge codes (rejected: the number would equal the number of `aar` runs).
 row fails the run instead of silently resetting to one. A lesson renamed in
 the code table starts a new counter; there is no migration path, because there
 are no counters in the wild yet.
+
+## D15 — A dependency bump is recorded, not waved through
+
+`Cargo.toml` pins `rusqlite = { version = "0.43", features = ["bundled"] }` and
+`Cargo.lock` resolves `rusqlite` 0.43.0 with `libsqlite3-sys` 0.40.0. The bump
+came from dependabot PR #4 (commit `e6ce4d4`, 2026-12-01, merged as `91634fd`
+on 2026-12-02) with no entry here, which left the dependency record out of
+date.
+
+**What upstream changed.** 0.42.0 (2026-11-11) fixed a use-after-free in
+`Session::apply`, a memory leak when registering a collation or function with
+an invalid name, and a panic in a zero-argument deterministic scalar function.
+0.43.0 (2026-11-15) fixed three more use-after-free paths
+(`ChangesetIter::start_strm`, `Connection::column_metadata`,
+`Filter::in_values`), rejected empty or comment-only SQL, and fixed a panic on
+short `TEXT` timestamps.
+
+**What it means here.** Rushd calls `Connection`, `Error`, `Transaction` and
+`params`, and none of those paths changed. It calls none of the APIs the
+upstream fixes touch, so the honest claim is narrow: the bump moves rusqlite's
+own code forward and brings the SQL-rejection hardening. The bundled SQLite
+did **not** move: `libsqlite3-sys` 0.39.1 already bundled SQLite 3.54.1, and
+0.40.0 bundles the same 3.54.1. The gate ran green on the merged commit
+`91634fd`: 157 tests, `eval all`, `doctor --strict`.
+
+**Why a bump needs an entry.** D1 allows exactly two dependencies. A version
+bump of an existing dependency is not a third dependency, but it still moves
+the SQLite bindings underneath the store, so it gets the same treatment as a
+new one: the version, what upstream changed, what this code base actually
+calls, and what the gate said.
+
+**Alternatives.** Pinning 0.41.1 to keep the old bindings (rejected: it leaves
+a stale dependency record and leaves out the SQL-rejection hardening).
+Vendoring SQLite (rejected: D1 and D2).
+
+**Cost.** The bindings move from 0.41.1 to 0.43.0 while the bundled SQLite
+stays at 3.54.1. Behaviour changes in the binding layer can surface as new
+query errors; the gate covers the paths this code base exercises.
+
+## D16 — Every lesson code has a verdict: check, not gated, or gauge
+
+A lesson that nothing checks is a note. This entry is the mapping from lesson
+code to the thing that would catch it. It is documentation only: no code
+changes with it, because `doctor --strict` fails on any warning and the gate
+runs `doctor` against the live store, so a backlog warning would turn the
+gate red in normal operation.
+
+| Code | Kind | Verdict | What enforces it |
+|---|---|---|---|
+| `stale-handoff` | episode | check | `rushd handoff --check`, wired into `make check` |
+| `gate-red` | episode | check | `scripts/gate.sh` writes `FAIL <step>` into `target/gate.log` |
+| `ticket-backlog` | episode | not gated (still counted) | nothing; an open ticket queue is normal operation |
+| `todo-backlog` | episode | not gated (still counted) | nothing; an open TODO list is normal operation |
+| `effect-retry` | gauge | never counted (D14) | nothing |
+| `stuck-limit` | gauge | never counted (D14) | the gauge itself counts nothing; while a stuck fault is open, I11 holds the release gate red |
+| `turn-budget` | gauge | never counted (D14) | nothing |
+
+"Check" means a command today catches it. "Not gated" means nothing catches
+it, and the lesson is still counted, still written to memory once, and still
+listed in `LESSONS.md` (D14). "Gauge" means the number is cumulative and
+never counted as a recurrence (D14). The `stuck-limit` gauge counts the
+*open* stuck faults — one per ticket, cleared when the ticket is no longer
+stuck — so its number is a picture of now, not a tally of the past; it stays
+a gauge because counting it as a recurrence would count `rushd aar` runs
+rather than faults, and the fault itself is already gated by I11.
+
+No code carries a "loop candidate" verdict, and that is a result rather than an
+omission. The promotion condition is three distinct episode codes repeating
+within sixty days of counted lessons shipping, measured on 2027-01-30. Until
+that measurement exists there is nothing to promote.
+
+**The next step, recorded here so it is not lost.** When the doctor prints
+these verdicts, the decision to surface or withhold a lesson must be one
+closed Rust enum with a single recording site, so a new path that surfaces a
+lesson cannot ship without declaring its verdict. The doctor must also report
+the share of decisions taken without the information the verdict needs; that
+share is expected to be zero, and a doctor invariant can hold it there.
+
+**Why.** Every row names either the command that catches the lesson or states
+plainly that nothing does. The empty loop-candidate column is evidence for the
+stop rule, not a gap in the table.
+
+**Alternatives.** Doctor warnings for the backlog codes (rejected: they make
+the daily gate red). A `lesson` eval gate (deferred: it needs the same
+measurement as the doctor output).
+
+## D17 — A corrupt kv row fails loudly, and the store says so
+
+`store::kv_get` folds "the key is absent", "the row is not valid JSON" and
+"the row holds the wrong type" into one answer. For a row that owns state,
+that means a corrupt row reads as absent and resets the state. Two rows own
+state: the file-tail offset (`source.<path>.offset`) and the instance pid
+(`instance.pid`). A third row, the retention stamp (`retention.last`), is a
+schedule hint.
+
+**The rule.** A strict read (`kv_get_strict`, `kv_get_i64_strict`,
+`kv_get_u64_strict`) tells those three answers apart and names the key in the
+error. The three rows above are read strictly. Every lenient read that
+remains is written down in `tests/measurement_integrity.rs` with its reason
+and the key it reads, and that test fails if a new lenient read appears, if a
+lenient read touches a new key, or if a strict read drops its error. A key
+built with `format!` is pinned by its format string, so a reader that changes
+the row it reads changes the list; a read whose key is not a literal at all is
+pinned as `<computed>`.
+
+**The guard reads the shape, and one marker is the escape hatch.** A scanner
+cannot prove what a piece of code means, so the guard accepts the shapes it
+can verify — the error is propagated with `?`, or handed back by a `match`,
+`if let` or `let … else` arm — and refuses everything else. A `?` that only
+leaves a closure, a result bound to `_`, an `Err` arm that returns a default,
+an inspected error (`.is_ok()`, `.is_err()`, `.err()`) and a panic are all
+refused: an inspected error is a boolean, and a boolean can be used as the
+default the strict read was meant to prevent. The arm must *be* the return —
+`return Err(e)` or `Err(e)` at the start of the arm body — because an error
+returned in one branch of an arm and dropped in the others is dropped. The
+one legitimate swallow, the retention repair below, carries the marker
+`strict-read: handled:` with its reason next to it: an explicit, greppable
+decision that a reviewer can see, rather than a loophole the scanner cannot
+judge.
+
+**The rules, in full.** The guard finds its subjects by shape, so a new name
+cannot slip past a list of names:
+
+- A *strict site* is any call whose name ends in `_strict`. A wrapper around a
+  strict read must carry the same suffix, so its call sites are checked too:
+  a wrapper that folds the error at its call site is the same hole as folding
+  it at the read.
+- A function that *hands the value it read to its caller* — the read is the
+  tail expression, or the value is returned unchanged — is a violation. The
+  caller would hold a value beside an error, and could keep the value and drop
+  the error, which is the silent reset this decision removes. A function that
+  *uses* the value (`.is_some()`, a parse, a comparison) returns something
+  else, and its caller cannot keep a row it never got.
+- A `?` that only leaves a closure, or an async block, is refused: it leaves
+  that block, and the caller of the block never sees the error.
+- The folding methods include `or`, `or_else`, `map_or` and `map_or_else`:
+  `reader(…).or(Ok(0))?` propagates a value the reader never produced.
+- The `Err` arm must be the match's *own* top-level arm. An `Err` pattern
+  nested in another arm's body belongs to that body's match, so picking the
+  first `Err` in the block would read a nested match as if it were this
+  match's arm.
+- A lenient read is pinned by its **second argument** — the key — and the key
+  must name itself: a literal, or a `format!` whose format string is a
+  literal. A key built from anything else is `<computed>`, and a computed key
+  may not be allowlisted: the allowlist has to name the row, and a key that
+  comes from somewhere else names no row at all.
+- The SQL scan reads the SQL text: raw strings count, quotes and
+  qualifications are normalised (`"kv"`, `main.kv`, `main . kv` are the same
+  table), an expression over the value column counts (`length(v)`,
+  `json_extract(v, …)`), and a table assembled at run time counts, because the
+  value column may be the one that is read. The only query the scan allows is
+  the query inside the four canonical readers in `store.rs`; a wrapper that
+  reads the value column behind them is still caught.
+
+**What the guard cannot see.** It reads the source, not the program: a
+closure that collects the result and propagates it to the caller
+(`closure-collect-propagate`) is handled by the code but not by the scanner,
+so it takes the marker, with a reason. A macro that builds the call at
+expansion time is not a shape the scanner can read. A marker with a real
+reason is still a human decision: the guard checks that the marker exists,
+covers one read and names a reason — it cannot check that the reason is
+true. The guard is a floor, not a proof: what it proves is that the *named*
+shapes are refused and that every new lenient read, new key or new escape
+hatch has to be written down.
+
+**The marker rules, in full.** The marker must live in a comment — a marker
+inside a string literal is text, not a decision. The reason is the rest of
+that comment's line, so the comment terminator (`*/`) can never be mistaken
+for a reason and a marker with no reason does not work. A marker covers
+exactly one read — the nearest one on its line, or the next one below it, but
+never a read in another function — so it cannot bless a second, unhandled
+read in the same statement. The markers are counted per file and pinned in
+`HANDLED`, so a new escape hatch is a decision somebody makes on the record;
+the pin is a count and not an identity, because a marker moves when the code
+around it moves, and a pin that breaks on a moved line trains people to
+delete the pin instead of the read.
+
+**A row that reads but cannot be right stops the daemon.** A strict read
+tells "absent", "malformed" and "wrong type" apart, but a row that *is* the
+right type can still hold a value that cannot be true. Two rows do:
+
+- `instance.pid` holds a process id. A pid that is not positive is not a
+  process id: the row is corrupt. The claim refuses it instead of overwriting
+  it, because overwriting it would make the corruption disappear and let a
+  second instance claim the store. The doctor calls it unreadable, so
+  `doctor --strict` and `rushd serve` agree.
+- `source.<path>.offset` holds a byte offset. An offset past the end of the
+  file means the file was rotated or truncated, or the row is wrong — and the
+  store keeps no state that tells those apart. The poll stops and names the
+  row: a reset re-reads the file from the start and starts work that already
+  ran, which is the replay this decision removes.
+
+**One store, one writer, enforced.** A daemon that cannot claim the store
+refuses to start instead of running passes beside the instance that owns it:
+two writers on one store run the work twice. The HTTP daemon claims the store
+before its pass thread starts, so a corrupt pid stops it before it can run
+anything. The refusal is an error, not a warning: a daemon that keeps running
+without the claim is the double-execution hazard the claim exists to prevent.
+
+**The three rows fail differently, on purpose.**
+
+- `instance.pid` and `source.<path>.offset` are *state*. An unreadable pid
+  could let a second instance claim the store and requeue a live instance's
+  running effects, so the run fails and the daemon refuses to start. An
+  unreadable offset could re-ingest a whole file and start work that already
+  ran, so the poll fails.
+- `retention.last` is a *schedule hint*. "When did retention last run" is not
+  state that must not be lost: an unreadable stamp means "we do not know", so
+  retention runs now, the stamp is rewritten, and a
+  `watchdog.retention.repaired` event records the repair. Failing the pass
+  instead would leave the store growing without bound and write a new problem
+  row every pass. The stamp is rewritten *before* the work below it, so a
+  failure in the retention pass cannot make the repair repeat for ever, and
+  the repair and its record are written in one transaction, so a crash between
+  them cannot lose the record. Each corruption episode is recorded once per
+  instance.
+
+**Why the doctor knows, and why it does not know everything.** A store that
+holds a corrupt state row must not report itself healthy: `rushd serve` would
+refuse to start while `doctor --strict` said everything was fine, and the
+release gate would stay green. Invariant I12 reads the same two rows strictly
+and fails, naming the key, so the gate sees what the daemon refuses to start
+on. It also fails when the rows cannot be listed at all: a row that cannot be
+read is not a healthy row, and skipping it would hide the fault. The
+retention stamp is deliberately *not* in I12: the daemon repairs it in-band,
+so gating on it would hold the release gate red for a row the system fixes by
+itself. The check names the rows it covers, because a check called "the rows
+that own state" would invite the belief that it covers every state row, and
+`stopped.*` and `thread_scope.*` are read leniently on purpose (see
+`TODO.md`).
+
+**The repair is one deliberate step, and the instruction differs per row.** A
+repair that guesses (delete the row, reset the counter) can destroy the state
+the row was protecting. The doctor names the row and says what to do about
+that row: deleting a live `instance.pid` restores exactly the double-execution
+hazard this decision removes, so the instruction says to make sure no other
+instance is running first, and it does not offer to set a value by hand,
+because a hand-set pid is a guess about which instance is running. Deleting an
+offset row re-reads the file from the start, which is deduped by byte offset
+but can replay work on a rotated file, so the instruction says to set a valid
+offset when the operator knows it.
+
+**What the operator sees, and what stays local.** The key of an offset row
+carries the path the operator chose to tail, so the error, the doctor detail
+and the generated handoff carry that path. The store is owner-only, no HTTP
+route exposes the doctor output, and the value of a row never appears in an
+error — only its key and the kind of fault.
+
+**A repeated fault is one row, and a fault that is over is cleared.** A pass
+that keeps failing now writes one problem row per distinct fault instead of
+one row per pass: the old shape filled the table at the pass rate (~43k rows
+a day at the default cadence), and the open-problem count measured the clock
+rather than the fault. The identity of a fault is the code and the reference
+— the thing that failed — and the text is its *latest wording*, so a fault
+whose message changes (a provider answer, a path) refreshes one row instead
+of writing a new one every attempt; two effects that fail the same way are
+two faults, because their references differ. A *pass* fault uses the constant
+reference `runtime`, so a pass whose message varies every attempt still
+writes one row; the row then carries the latest wording of the last failure.
+The check and the write are one
+transaction, so two writers cannot both see an empty table and both write the
+row. A pass that works clears the rows it wrote: a fault that is over must not
+hold the release gate red, and a fault that comes back writes a fresh row with
+a fresh time, so the operator can see that it returned. The clear reads
+first and writes only when a row is there, because an idle daemon must not
+pay for a durable write on every pass.
+
+Both daemons record the pass outcome through the same `loops::pass_and_record`
+path, so the worker loop and the HTTP serve loop cannot disagree about what
+a pass means: one of them writing a problem row and the other not would make
+the open-problem count depend on which daemon is running. The clear is by
+code, not by instance: `instance.pid` is the single-writer claim on the
+store (one daemon owns it), so a row another instance wrote cannot be open
+under this store, and clearing by code cannot reach across instances.
+
+**A fault names one thing, and only that thing clears it.** The `stuck`
+family is one row per ticket: a ticket that stalls again refreshes the row
+it already has, so the table cannot grow at the incident rate. When the
+assignment is no longer running it cannot be stuck, so that ticket's row is
+cleared — and only that ticket's row, because the fault names its reference.
+The `effect` family is one row per effect identity (kind and key), and a
+recovered effect clears its own row when it completes. A fault that is over
+must not hold the release gate red, and a fault that comes back writes a
+fresh row with a fresh time, so the operator can see that it returned.
+
+**Alternatives.** Keeping the lenient reads (rejected: the silent reset is
+the bug this removes). Repairing the rows on read (rejected: a guess that
+destroys state). A `rushd repair` command (deferred: new CLI surface, and
+v0.1 is closed; the doctor names the row and `sqlite3` can delete it).
+Repairing the file offset in-band like the retention stamp (rejected: the
+offset is state — it says how far the file was read — and a rotated file can
+replay work, so the failure stays loud; the doctor tells the operator what a
+deleted offset costs).
+
+**Cost.** A store with a corrupt `instance.pid` no longer starts until an
+operator repairs the row; a store with a corrupt file offset no longer polls
+(it is the poll that reads the offset, not the daemon); a second daemon on the
+same store now refuses to start instead of running beside the first. The
+error names the key, the doctor names the key and the precondition, and the
+event log records the retention repair. One asymmetry is deliberate: the
+retention stamp is rewritten *before* retention runs, so a failure in the
+retention pass leaves the stamp valid and the next pass waits for the daily
+window instead of retrying at once. The failure is still recorded as a
+problem row, and the window is bounded, but a store whose retention keeps
+failing will retry retention once a day rather than once a pass.
+
+**The guard is a floor, and it costs lines.** The scanner is a source
+reader, so it is the largest file in the repository: about 2,300 lines of a
+test, against roughly 900 lines of product code in the change. That is the
+honest cost of a rule that refuses to guess, and it is paid in the test
+suite, not in the shipped binary. If the guard ever grows past the point
+where a reviewer can hold it in their head, the cheaper answer is a smaller
+guard with a named false positive, not a bigger one.

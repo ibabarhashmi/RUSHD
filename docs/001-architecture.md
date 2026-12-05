@@ -18,7 +18,9 @@ itself — restart-safe at every step.*
    Everything else is the standard library: no TLS crate, no HTTP framework,
    no async runtime. HTTP and CLI brains shell out to `curl` and the installed
    harness, so the system stays transport-agnostic and dependency-free.
-3. **One store.** One SQLite file, WAL, one writer per state.
+3. **One store.** One SQLite file, WAL, one writer per state. A daemon that
+   cannot claim the store refuses to start: two writers on one store run the
+   work twice.
 4. **Restart-safe.** Every external effect is a row committed in the same
    transaction that decided it. `kill -9` loses nothing acknowledged.
 5. **A system, not a feature list.** The v0.1 surface is closed. Improvement
@@ -84,7 +86,7 @@ itself — restart-safe at every step.*
 | `prompts.rs` | system prompts, memory block, inline & spill |
 | `server.rs` | HTTP: `/trigger`, `/status`, `/tickets`, `/memory`, `/health`; token auth |
 | `egress.rs` | deny-internal egress rules for worker HTTP |
-| `doctor.rs` | invariants I0-I11 + strict mode |
+| `doctor.rs` | invariants I0-I12 + strict mode |
 | `evals.rs` | the gate suite (scenarios + assertions) |
 | `handoff.rs` | HANDOFF.md generator and the staleness gate |
 | `aar.rs` | after action review, lessons |
@@ -105,6 +107,7 @@ itself — restart-safe at every step.*
 | I9 | an assignment interrupted by a crash is closed and the ticket gets a fresh assignment; a follow-up on an open ticket always starts a live assignment |
 | I10 | `report(kind=ready)` implies the worker ended its turn |
 | I11 | the kernel reports its own problems: no open problem survives a green gate |
+| I12 | the kv rows that own the daemon are readable and hold a possible value: `instance.pid` (a positive process id) and every `source.*.offset` |
 
 ## Acceptance gates (the recursive feedback loop)
 

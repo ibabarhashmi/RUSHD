@@ -128,7 +128,8 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
         lessons.push(Lesson::gauge(
             "stuck-limit",
             format!(
-                "{} assignments hit the stuck limit: the turn budget or the brief is too small.",
+                "{} tickets are stuck right now: no heartbeat for the stuck window, so the \
+                 turn budget or the brief is too small for them.",
                 stuck
             ),
         ));
