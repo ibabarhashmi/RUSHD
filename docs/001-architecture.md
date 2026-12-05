@@ -130,6 +130,9 @@ writes a lesson back into memory.
 
 The gates above run inside one process. G11 runs the binary itself, in a
 scratch home, with the mock brain: the guide is `docs/004-e2e-testing.md`.
+The same journey with a real model is opt-in and outside the gate
+(`./scripts/e2e-real.sh`), because a provider call costs money and is not
+deterministic.
 
 ## Compaction protocol (enforced, not advised)
 

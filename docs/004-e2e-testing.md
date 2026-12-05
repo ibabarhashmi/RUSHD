@@ -57,7 +57,76 @@ This table is the checklist. It changes in the same pull request as the code.
 | 13 | `the_aar_and_the_handoff_write_what_the_operator_needs` | "What did I learn? Where is the state I left?" | `aar` writes `AAR.md` and `LESSONS.md`, `handoff` writes `HANDOFF.md`, and `handoff --check` says it is fresh | the printed lines; the files on disk |
 | 14 | `the_cli_refuses_bad_input` | "I typed it wrong." | `note`, `recall`, `ask`, `poll` and an unknown command fail with a line that says what was missing | the exit code; the message |
 
-## 4. A run, from the outside
+## 4. The real-brain journey
+
+The mock suite proves the **system**. It cannot prove the **wiring to a
+model**: that the same binary, the same command line, the same door and the
+same daemon answer when a real provider stands behind the brain adapter.
+
+`tests/e2e_real_brain.rs` is that layer. Same product surface — the command
+line, the HTTP door, the daemon — with one difference: the brain is a real
+provider, and the scripted steps are removed from the environment.
+
+| Where | Command | What it shows |
+|---|---|---|
+| Local | `./scripts/e2e-real.sh` | the provider's own words, with every command it ran |
+| Local, another provider | `./scripts/e2e-real.sh nvidia` | the same journey against a different brain |
+| Raw | `RUSHD_E2E_BRAIN=nvidia cargo test --test e2e_real_brain -- --ignored` | the scenarios only |
+
+Every scenario is `#[ignore]`: the suite needs a provider, it costs money and
+it is not deterministic, so it does not run in the gate or in CI. It runs when
+a person asks for it.
+
+### The rules
+
+- **No mock, anywhere.** The brain spec must not be `mock`; the store must
+  hold the real spec; `RUSHD_MOCK_STEPS` is removed from the environment of
+  every command. A real run cannot quietly degrade into a scripted one.
+- **Only the product's own surface.** No library calls, no internals, no rows
+  written by hand.
+- **Assertions are about the system, never about the model's wording.** What
+  the model says changes; what the product does with it must not. The
+  scenarios ask for `kind=ready`, so the reply path is deterministic.
+- **The cost is bounded.** `MAX_TURNS 8` — a careful worker needs five turns
+  (look, write, read it back, finish) and four cut it off before `finish` —
+  and every wait has a deadline.
+
+### The scenarios
+
+| # | Scenario | What it proves |
+|---|---|---|
+| 1 | `the_brain_answers_a_step` | the provider answers a step the kernel can act on: the tool on its own line, the arguments as one JSON object |
+| 2 | `a_request_is_answered_end_to_end` | `ask` → ticket → the model's report (`ready`) → the answer delivered to the outbox → `doctor --strict` green |
+| 3 | `the_door_answers_a_real_request` | `POST /trigger` → the daemon does the work with the real brain → the reply is delivered |
+| 4 | `the_worker_uses_its_tools` | the model uses the tools it was given: it writes `hello.txt` in its ticket directory and reads it back before it finishes |
+| 5 | `the_store_is_healthy_after_real_work` | after real work the doctor is green, no effect failed, no problem is open, and the operator's `aar` still works |
+
+### A real run, from the outside
+
+```
+$ rushd ask write a file named hello.txt in your working directory containing the word hello, then finish with kind=ready
+  ticket 8c816cc936df59f67b5fe125
+  [acknowledgement] On it: write a file named hello.txt in your working directory conta…
+  [result] Created hello.txt in the working directory containing the word hello, then verified its contents by reading it back.
+  stage: person/review
+the worker used 6 model turn(s)
+```
+
+### What it costs, and what it does not cover
+
+Measured on 2026-12-05 against `nvidia` (`nvidia:minimaxai/minimax-m3.1-flash`):
+the five scenarios took 75–128 s over three runs, the workers used 9 turns in
+total (1 for a plain ask, 6 for the tool scenario), and a provider call took
+4–12 s. That is about 14 calls per run; `MAX_TURNS` is the hard stop.
+
+| Limit | Why |
+|---|---|
+| The `cli:` brain adapter has no timeout | a hung CLI brain hangs the worker; the HTTP adapter caps its call at 180 s |
+| Ollama needs a chat model pulled | this machine has `nomic-embed-text` and `qwen3-coder:480b-cloud` only — neither answers a chat turn |
+| The model's wording is never asserted | the suite proves the product's handling, not the model's quality |
+| Not in the gate, not in CI | it costs money and is not deterministic; `scripts/e2e-real.sh` is the operator's call |
+
+## 5. A run, from the outside
 
 What `./scripts/e2e.sh --serial` prints (trimmed; `$RUSHD_HOME` stands in for
 the scratch path):
@@ -89,7 +158,7 @@ $ rushd serve
   ! rushd: another instance holds the store; this daemon refuses to start: one store, one writer
 ```
 
-## 5. How to add a scenario
+## 6. How to add a scenario
 
 1. **Write the user's sentence first.** "I typed X and expected Y." A scenario
    without a sentence is usually a unit test in the wrong place.
@@ -111,7 +180,7 @@ $ rushd serve
    the table is a scenario nobody knows about.
 8. **Run `./scripts/e2e.sh` and `./scripts/gate.sh`.** Both must be green.
 
-## 6. The rules that keep it honest
+## 7. The rules that keep it honest
 
 - **No network, no key.** The mock brain only. Provider keys are removed from
   the environment of every command, so a test cannot reach a provider by
@@ -127,11 +196,11 @@ $ rushd serve
   break when the product's behaviour changes; it is not allowed to break
   because a private function was renamed.
 
-## 7. What this suite does not cover
+## 8. What this suite does not cover
 
 | Gap | Why it is not here | What covers it instead |
 |---|---|---|
-| A real model | a provider call is slow, costs money, and is not deterministic | `rushd eval live` (needs `RUSHD_EVAL_LIVE=1` and a key) |
+| A real model in the gate | a provider call is slow, costs money, and is not deterministic | §4 — the opt-in real-brain journey, run by hand |
 | Load and soak | a pass loop under pressure is a different kind of test | none yet — an open item, not a covered risk |
 | A second host | Rushd is one store on one machine | outside v0.1 |
 | Windows | the product uses Unix process groups and permission bits | outside v0.1 |
@@ -139,7 +208,7 @@ $ rushd serve
 | The compaction plugin | it belongs to the harness, not the binary | `scripts/plugin-proof.sh`, run by the gate |
 | Security defects with a known shape | probes hunt one defect each | `scripts/audit/probe.sh` |
 
-## 8. Maintenance
+## 9. Maintenance
 
 - §3 is the checklist: it is updated with the code, never after it.
 - A deleted scenario is deleted from the table in the same pull request.
@@ -147,4 +216,5 @@ $ rushd serve
   understand here, the scenario is hard to use.
 - Last verified: 2026-12-05 — `./scripts/e2e.sh --serial`: 14 passed, 0
   failed; six consecutive runs (five parallel, one serial) green; the full
-  gate green.
+  gate green. `./scripts/e2e-real.sh` against `nvidia`: 5 passed, 0 failed
+  (75–128 s, about 14 provider calls).

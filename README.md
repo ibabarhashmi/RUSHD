@@ -304,6 +304,9 @@ The end-to-end suite drives the real binary the way an operator does — the
 commands, the output, the failures. Run it with `./scripts/e2e.sh`; the guide
 is [docs/004-e2e-testing.md](docs/004-e2e-testing.md).
 
+The same journey against a real model — no mock anywhere — is opt-in, because
+it needs a provider and costs money: run it with `./scripts/e2e-real.sh`.
+
 ## Project layout
 
 ```
