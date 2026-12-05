@@ -132,12 +132,12 @@ the worker used 6 model turn(s)
 ### What it costs, and what it does not cover
 
 Measured on 2026-12-05 and 2026-12-06 against `nvidia`
-(`nvidia:minimaxai/minimax-m3.1-flash`): the five scenarios took 75–185 s over
-four runs, a provider call took 4–12 s, a plain ask used one worker turn and
-the tool scenario four to six (the model checks as much as it thinks it must).
-A request costs one assessment call plus the worker's turns, and the probe
-costs one call: about 12–15 calls for the five scenarios, and `MAX_TURNS` is
-the hard stop on the worker's share.
+(`nvidia:minimaxai/minimax-m3.1-flash`): the five scenarios took 144–185 s on
+the final code (75–128 s on the first draft), a provider call took 4–12 s, a
+plain ask used one worker turn and the tool scenario four to six (the model
+checks as much as it thinks it must). A request costs one assessment call plus
+the worker's turns, and the probe costs one call: about 12–15 calls for the
+five scenarios, and `MAX_TURNS` is the hard stop on the worker's share.
 
 | Limit | Why |
 |---|---|
@@ -243,4 +243,4 @@ $ rushd serve
 - Last verified: 2026-12-05 — `./scripts/e2e.sh --serial`: 14 passed, 0
   failed; six consecutive runs (five parallel, one serial) green; the full
   gate green. `./scripts/e2e-real.sh` against `nvidia`: 5 passed, 0 failed
-  (75–185 s, about 12–15 provider calls).
+  (144–185 s on the final code, about 12–15 provider calls).
