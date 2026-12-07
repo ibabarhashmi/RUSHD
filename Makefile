@@ -1,11 +1,15 @@
 CARGO ?= cargo
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: check build test clippy eval doctor handoff handoff-check aar install clean
+.PHONY: check build test clippy eval doctor handoff handoff-check aar install clean release-check
 
 ## check — the acceptance gate. Fails on any red command.
 check:
 	@./scripts/gate.sh
+
+## release-check — the release gate: the acceptance gate plus the whole-product journey.
+release-check: check
+	@./scripts/e2e-whole.sh
 
 build:
 	$(CARGO) build --release
