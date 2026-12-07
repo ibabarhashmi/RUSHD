@@ -186,55 +186,7 @@ impl Home {
     /// after `secs`.  The output is kept in files, so a daemon that floods a
     /// pipe cannot block and a failed test can show what it printed.
     pub fn bounded(&self, args: &[&str], secs: u64) -> Bounded {
-        let out_path = self.dir.join("bounded.out");
-        let err_path = self.dir.join("bounded.err");
-        let out = File::create(&out_path).expect("the output file");
-        let err = File::create(&err_path).expect("the error file");
-        let mut cmd = self.command(args);
-        cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-        let mut child = spawn_group(&mut cmd);
-        let deadline = Instant::now() + Duration::from_secs(secs);
-        let mut code = None;
-        let mut wait_error = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    code = Some(status.code().unwrap_or(-1));
-                    break;
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    wait_error = true;
-                    break;
-                }
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let timed_out = code.is_none() && !wait_error;
-        if code.is_none() {
-            // The child and everything it started: a `cli:` brain is a
-            // grandchild, and killing only the direct child would leave it
-            // running and spending money.
-            kill_group(&mut child);
-        }
-        let bounded = Bounded {
-            code,
-            stdout: std::fs::read_to_string(&out_path).unwrap_or_default(),
-            stderr: std::fs::read_to_string(&err_path).unwrap_or_default(),
-            timed_out,
-            wait_error,
-        };
-        println!("$ rushd {} (bounded)", args.join(" "));
-        for line in bounded.stdout.lines() {
-            println!("  {}", line);
-        }
-        for line in bounded.stderr.lines() {
-            println!("  ! {}", line);
-        }
-        bounded
+        self.bounded_with(args, &[], secs)
     }
 
     /// Run a command that must finish, and give it a deadline.  A real
@@ -316,12 +268,7 @@ impl Home {
     }
 
     /// The same, with extra environment, for a command that must succeed.
-    pub fn bounded_ok_with(
-        &self,
-        args: &[&str],
-        extra: &[(&str, &str)],
-        secs: u64,
-    ) -> String {
+    pub fn bounded_ok_with(&self, args: &[&str], extra: &[(&str, &str)], secs: u64) -> String {
         let out = self.bounded_with(args, extra, secs);
         assert!(
             !out.timed_out,
@@ -740,9 +687,8 @@ pub fn triggered_ticket(out: &str) -> String {
 
 /// The door's JSON body.
 pub fn json_body(reply: &Reply) -> serde_json::Value {
-    serde_json::from_str(&reply.body).unwrap_or_else(|e| {
-        panic!("the door must answer JSON ({}): {}", e, reply.body)
-    })
+    serde_json::from_str(&reply.body)
+        .unwrap_or_else(|e| panic!("the door must answer JSON ({}): {}", e, reply.body))
 }
 
 /// A number in the door's JSON body: `door_number(&reply, &["tickets", "open"])`.
@@ -840,7 +786,8 @@ pub fn replies_for(home: &Home, ticket: &str) -> Vec<(String, String)> {
 /// call and the product did the wrong thing with it.
 pub fn tool_calls(home: &Home) -> Vec<String> {
     let conn = home.conn();
-    let Ok(mut stmt) = conn.prepare("SELECT content FROM message WHERE role='assistant' ORDER BY id")
+    let Ok(mut stmt) =
+        conn.prepare("SELECT content FROM message WHERE role='assistant' ORDER BY id")
     else {
         return Vec::new();
     };
@@ -861,7 +808,8 @@ pub fn tool_calls(home: &Home) -> Vec<String> {
 /// The transcript, for a failure message.
 pub fn transcript(home: &Home) -> String {
     let conn = home.conn();
-    let Ok(mut stmt) = conn.prepare("SELECT role || ': ' || content FROM message ORDER BY id") else {
+    let Ok(mut stmt) = conn.prepare("SELECT role || ': ' || content FROM message ORDER BY id")
+    else {
         return "  (the messages cannot be read)\n".to_string();
     };
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
@@ -1002,4 +950,3 @@ impl Drop for Stub {
         }
     }
 }
-
