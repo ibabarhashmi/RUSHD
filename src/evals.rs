@@ -178,7 +178,7 @@ fn doctor_gate() -> Outcome {
             &mut conn,
             &ticket,
             &aid,
-            "ready",
+            kernel::ReportKind::Ready,
             "the endpoint exists",
             None,
             &[],
