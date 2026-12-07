@@ -128,7 +128,8 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
         lessons.push(Lesson::gauge(
             "stuck-limit",
             format!(
-                "{} assignments hit the stuck limit: the turn budget or the brief is too small.",
+                "{} tickets are stuck right now: no heartbeat for the stuck window, so the \
+                 turn budget or the brief is too small for them.",
                 stuck
             ),
         ));
@@ -642,8 +643,11 @@ fn write_at_scope(conn: &Connection, root: &Path, scope: &str) -> R<(String, Sum
         for state in &bullets {
             writeln!(f, "- [{}] {}", state.marker, util::one_line(&state.text))?;
         }
+        crate::store::restrict(&lessons_path);
     }
-    std::fs::write(root.join("AAR.md"), &text)?;
+    let aar_path = root.join("AAR.md");
+    std::fs::write(&aar_path, &text)?;
+    crate::store::restrict(&aar_path);
     tx.commit()?;
     Ok((text, summary))
 }

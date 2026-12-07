@@ -181,6 +181,7 @@ fn doctor_gate() -> Outcome {
             "ready",
             "the endpoint exists",
             None,
+            &[],
         )?;
         memory::append(&conn, "global", "2026-01-01", "the doctor gate ran")?;
         let report = doctor::run(&conn)?;
