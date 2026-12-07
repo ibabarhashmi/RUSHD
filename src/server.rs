@@ -497,25 +497,34 @@ pub fn serve(addr: &str) -> R<()> {
         token_path().display(),
         TOKEN_HEADER
     );
-    // Kernel loop in its own thread with its own connection.
-    {
-        let settings_pass = config::Settings::load(&store::open_default()?);
-        std::thread::spawn(move || loop {
-            if let Ok(mut conn) = store::open_default() {
-                let _ = crate::loops::pass(&mut conn, false);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(
-                settings_pass.pass_secs.max(1),
-            ));
-        });
-    }
     // The front door is a host too: it repairs what the last crash left
-    // behind before it accepts work.
+    // behind before it accepts work — and it claims the store before any pass
+    // runs, so a corrupt pid stops the daemon before it can run work.
     {
         let mut conn = store::open_default()?;
         for action in crate::loops::watchdog_startup(&mut conn)? {
             eprintln!("rushd: {}", action);
         }
+    }
+    // Kernel loop in its own thread with its own connection.
+    {
+        let settings_pass = config::Settings::load(&store::open_default()?);
+        std::thread::spawn(move || loop {
+            match store::open_default() {
+                Ok(mut conn) => {
+                    // The outcome is recorded, so a failed pass cannot be
+                    // dropped by this daemon: the fault row is what the
+                    // release gate sees.
+                    if let Err(e) = crate::loops::pass_and_record(&mut conn) {
+                        eprintln!("rushd: pass: {e}");
+                    }
+                }
+                Err(e) => eprintln!("rushd: cannot open the store: {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(
+                settings_pass.pass_secs.max(1),
+            ));
+        });
     }
     // One store for the front door: the schema runs once, not per request.
     let conn = Arc::new(Mutex::new(store::open_default()?));

@@ -11,6 +11,11 @@ const DDL: &str = r#"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
+-- A deleted row must not stay readable in the file's free pages: the store
+-- holds prompts, tool output and blobs, and retention deletes them.
+PRAGMA secure_delete=ON;
+-- Sorts and big queries must not write the store's contents to /tmp.
+PRAGMA temp_store=MEMORY;
 
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
@@ -217,11 +222,37 @@ pub fn kv_get_strict(conn: &Connection, k: &str) -> R<Option<serde_json::Value>>
     let raw = match raw {
         Ok(v) => v,
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-        Err(e) => return Err(e.into()),
+        // The key must be in the error: the column name is not enough when
+        // several state rows are in the same table.
+        Err(e) => return Err(crate::Error::Msg(format!("kv {}: {}", k, e))),
     };
     let value =
         serde_json::from_str(&raw).map_err(|e| crate::Error::Msg(format!("kv {}: {}", k, e)))?;
     Ok(Some(value))
+}
+
+/// A kv read for a counter that must be an integer.  "Absent" is a normal
+/// answer; a malformed or wrong-typed row is an error.  Reading it as
+/// "absent" would silently reset the counter.
+pub fn kv_get_i64_strict(conn: &Connection, k: &str) -> R<Option<i64>> {
+    match kv_get_strict(conn, k)? {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| crate::Error::Msg(format!("kv {}: expected an integer", k))),
+    }
+}
+
+/// A kv read for a counter that must be a non-negative integer.
+pub fn kv_get_u64_strict(conn: &Connection, k: &str) -> R<Option<u64>> {
+    match kv_get_strict(conn, k)? {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| crate::Error::Msg(format!("kv {}: expected an unsigned integer", k))),
+    }
 }
 
 pub fn kv_set(conn: &Connection, k: &str, v: &serde_json::Value) -> R<()> {
@@ -237,12 +268,89 @@ pub fn kv_del(conn: &Connection, k: &str) -> R<()> {
     Ok(())
 }
 
-pub fn problem(conn: &Connection, code: &str, reference: &str, text: &str) -> R<()> {
-    conn.execute(
-        "INSERT INTO problem(code,ref,text,at) VALUES(?1,?2,?3,?4)",
-        params![code, reference, text, crate::util::now()],
-    )?;
-    Ok(())
+/// A problem row that is written once per distinct fault.
+///
+/// The fault is the code and the reference: the thing that failed.  The
+/// text is its latest wording, so a fault whose message changes (a provider
+/// answer, a path) refreshes one row instead of writing a new one every
+/// attempt — otherwise the table grows at the failure rate and the
+/// open-problem count measures the clock, not the fault.
+///
+/// The check and the write are one transaction, so two writers cannot both
+/// see an empty table and both write the row.
+pub fn problem_once(conn: &mut Connection, code: &str, reference: &str, text: &str) -> R<()> {
+    let now = crate::util::now();
+    with_tx(conn, |tx| {
+        let existing: Option<i64> = match tx.query_row(
+            "SELECT id FROM problem WHERE cleared=0 AND code=?1 AND ref=?2 LIMIT 1",
+            params![code, reference],
+            |r| r.get(0),
+        ) {
+            Ok(id) => Some(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        match existing {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE problem SET text=?1, at=?2 WHERE id=?3",
+                    params![text, now, id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO problem(code,ref,text,at) VALUES(?1,?2,?3,?4)",
+                    params![code, reference, text, now],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Clear the open problem rows with this code.
+///
+/// The write only happens when there is a row to clear: an idle daemon must
+/// not pay for a durable write on every pass.  The rows are read and cleared
+/// in one transaction, so a fault written after the read is not cleared by
+/// mistake.
+pub fn clear_problems(conn: &mut Connection, code: &str) -> R<()> {
+    clear_problem_rows(conn, code, None)
+}
+
+/// Clear the open problem rows with this code and reference.
+///
+/// A fault that names one thing is cleared by naming it: a ticket that is no
+/// longer stuck must not clear another ticket's fault.
+pub fn clear_problem(conn: &mut Connection, code: &str, reference: &str) -> R<()> {
+    clear_problem_rows(conn, code, Some(reference))
+}
+
+/// Clear the open rows of one code, optionally narrowed to one reference.
+fn clear_problem_rows(conn: &mut Connection, code: &str, reference: Option<&str>) -> R<()> {
+    with_tx(conn, |tx| {
+        let ids: Vec<i64> = match reference {
+            Some(reference) => {
+                let mut st =
+                    tx.prepare("SELECT id FROM problem WHERE code=?1 AND ref=?2 AND cleared=0")?;
+                let rows = st.query_map(params![code, reference], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut st = tx.prepare("SELECT id FROM problem WHERE code=?1 AND cleared=0")?;
+                let rows = st.query_map(params![code], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        if ids.is_empty() {
+            // Nothing to clear: an idle daemon pays no durable write.
+            return Ok(());
+        }
+        for id in ids {
+            tx.execute("UPDATE problem SET cleared=1 WHERE id=?1", params![id])?;
+        }
+        Ok(())
+    })
 }
 
 pub fn problems(conn: &Connection) -> R<Vec<(String, String, String, String)>> {
@@ -290,6 +398,149 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(DDL_FOR_TESTS).unwrap();
         conn
+    }
+
+    #[test]
+    fn a_fault_is_cleared_by_its_own_reference_only() {
+        // A fault that names one thing is cleared by naming it: a ticket that
+        // is over must not clear another ticket's fault.
+        let mut conn = mem();
+        problem_once(&mut conn, "stuck", "ticket-a", "no sign of life").unwrap();
+        problem_once(&mut conn, "stuck", "ticket-b", "no sign of life").unwrap();
+        clear_problem(&mut conn, "stuck", "ticket-a").unwrap();
+        let open: Vec<String> = {
+            let mut st = conn
+                .prepare("SELECT ref FROM problem WHERE code='stuck' AND cleared=0")
+                .unwrap();
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        assert_eq!(open, vec!["ticket-b".to_string()], "one fault is over");
+    }
+
+    #[test]
+    fn clearing_a_fault_that_is_not_there_writes_nothing() {
+        // An idle daemon must not pay for a durable write on every pass.
+        let mut conn = mem();
+        clear_problem(&mut conn, "stuck", "ticket-a").unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "nothing to clear, nothing written");
+    }
+
+    #[test]
+    fn a_repeated_fault_is_written_once() {
+        // A pass that keeps failing must not fill the table with the same
+        // fault once per pass.
+        let mut conn = mem();
+        problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
+        problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "one row per fault");
+    }
+
+    #[test]
+    fn a_fault_whose_message_changes_refreshes_one_row() {
+        // The text is the latest wording, not the identity: a provider answer
+        // that differs every attempt must not write a new row every attempt.
+        let mut conn = mem();
+        problem_once(&mut conn, "effect", "a:1", "the provider answered 500").unwrap();
+        problem_once(
+            &mut conn,
+            "effect",
+            "a:1",
+            "the provider answered 500 again",
+        )
+        .unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
+            .unwrap();
+        let text: String = conn
+            .query_row("SELECT text FROM problem WHERE cleared=0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "one row per fault");
+        assert_eq!(
+            text, "the provider answered 500 again",
+            "the row carries the latest wording"
+        );
+    }
+
+    #[test]
+    fn two_faults_with_the_same_text_are_two_faults() {
+        // The reference is part of the fault: two effects that fail the same
+        // way are two faults, not one.
+        let mut conn = mem();
+        problem_once(&mut conn, "effect", "a:1", "the disk is full").unwrap();
+        problem_once(&mut conn, "effect", "b:2", "the disk is full").unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "the reference is part of the fault");
+    }
+
+    #[test]
+    fn a_cleared_fault_that_comes_back_writes_a_fresh_row() {
+        // A fault that is over must not hold the release gate red, and a
+        // fault that returns must be visible again.
+        let mut conn = mem();
+        problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
+        clear_problems(&mut conn, "pass").unwrap();
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(open, 0, "a cleared fault is not open");
+        problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(open, 1, "the recurring fault is open again");
+        assert_eq!(total, 2, "the recurrence is a fresh row");
+    }
+
+    #[test]
+    fn clearing_one_code_leaves_the_others_alone() {
+        let mut conn = mem();
+        problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
+        problem_once(&mut conn, "effect", "a:1", "the disk is full").unwrap();
+        clear_problems(&mut conn, "pass").unwrap();
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(open, 1, "only the named code is cleared");
+    }
+
+    #[test]
+    fn a_strict_read_names_the_key_when_the_row_is_not_text() {
+        // A BLOB in a TEXT column: the query fails, and the error must say
+        // which key is broken, not just which column.
+        let conn = mem();
+        conn.execute(
+            "INSERT INTO kv(k,v) VALUES(?1,?2)",
+            params!["blob.key", rusqlite::types::Value::Blob(vec![0, 1, 2])],
+        )
+        .unwrap();
+        let err = kv_get_strict(&conn, "blob.key").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("blob.key"),
+            "the error must name the key: {msg}"
+        );
     }
 
     #[test]

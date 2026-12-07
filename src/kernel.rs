@@ -742,6 +742,7 @@ pub fn report(
     kind: &str,
     text: &str,
     question: Option<&str>,
+    taken: &[String],
 ) -> R<()> {
     if !REPORT_KINDS.contains(&kind) {
         return crate::die(format!(
@@ -760,31 +761,19 @@ pub fn report(
         "UPDATE assignment SET state='ended', ended_at=?2 WHERE id=?1",
         params![assignment, util::now()],
     )?;
+    // The inputs this worker took are read now, whatever the outcome: the
+    // worker had them in its brief.  An input that arrived after the brief
+    // stays unread: it belongs to the next worker, and marking it read here
+    // would lose it.
+    if !taken.is_empty() {
+        mark_inputs_read(&tx, taken)?;
+    }
     let note_text = format!("ticket {} reported {}", short_ticket(ticket_id), kind);
     note(&tx, &t.scope, &note_text)?;
 
     match kind {
         "ready" => {
             queue_reply(&tx, ticket_id, None, "result", &t.thread, text)?;
-            // Check for unread inputs BEFORE marking them read, so we can start a new assignment if needed.
-            let unread: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM input WHERE ticket=?1 AND read_at IS NULL",
-                params![ticket_id],
-                |r| r.get(0),
-            )?;
-            if unread > 0 {
-                ensure_assignment(&tx, ticket_id)?;
-            }
-            // Mark all unread inputs for this ticket as read.
-            let unread_ids: Vec<String> = {
-                let mut st =
-                    tx.prepare("SELECT id FROM input WHERE ticket=?1 AND read_at IS NULL")?;
-                let rows = st.query_map(params![ticket_id], |r| r.get(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-            if !unread_ids.is_empty() {
-                mark_inputs_read(&tx, &unread_ids)?;
-            }
         }
         "blocked" | "failed" => {
             let msg = match question {
@@ -797,6 +786,24 @@ pub fn report(
             end_ticket(&tx, ticket_id, "dropped")?;
         }
         _ => {}
+    }
+    // Any outcome that leaves the ticket open: an unread input starts the
+    // next assignment.  A blocked or failed report leaves the ticket open
+    // (I9), and a person's answer must not sit unread with no worker.
+    let still_open: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM ticket WHERE id=?1 AND state='open'",
+        params![ticket_id],
+        |r| r.get(0),
+    )?;
+    if still_open > 0 {
+        let unread: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM input WHERE ticket=?1 AND read_at IS NULL",
+            params![ticket_id],
+            |r| r.get(0),
+        )?;
+        if unread > 0 {
+            ensure_assignment(&tx, ticket_id)?;
+        }
     }
     store::emit(
         &tx,
@@ -1136,9 +1143,106 @@ mod tests {
         .unwrap();
         let t = r.decision.unwrap();
         let (aid, _) = assignment_for(&conn, &t).unwrap();
-        report(&mut conn, &t, &aid, "ready", "done: the thing exists", None).unwrap();
+        report(&mut conn, &t, &aid, "ready", "done: the thing exists", None, &[]).unwrap();
         assert_eq!(ticket_stage(&conn, &t).unwrap(), "person/review");
         assert_eq!(queued_replies(&conn, 10).unwrap().len(), 2); // ack + result
+    }
+
+    #[test]
+    fn a_report_leaves_the_inputs_it_did_not_take_alone() {
+        let mut conn = mem();
+        let r = receive(
+            &mut conn,
+            "cli",
+            "cli:main",
+            "me",
+            "rushd do the thing",
+            "2026-01-01T00:00:00Z",
+            json!({}),
+        )
+        .unwrap();
+        let t = r.decision.unwrap();
+        let (aid, _) = assignment_for(&conn, &t).unwrap();
+        // An input the worker will be briefed with.
+        conn.execute(
+            "INSERT INTO input(id,ticket,kind,text,at)
+             VALUES('inp_early',?1,'trigger','the first detail','2026-01-01T00:00:30Z')",
+            params![&t],
+        )
+        .unwrap();
+        // The worker's brief: the inputs unread when it started.
+        let briefed: Vec<String> = unread_inputs(&conn, &t)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(briefed, vec!["inp_early".to_string()]);
+        // A follow-up arrives while the worker works.
+        conn.execute(
+            "INSERT INTO input(id,ticket,kind,text,at)
+             VALUES('inp_late',?1,'trigger','the detail','2026-01-01T00:01:00Z')",
+            params![&t],
+        )
+        .unwrap();
+        report(&mut conn, &t, &aid, "ready", "done", None, &briefed).unwrap();
+        // The late input is still unread: it belongs to the next worker.
+        let unread = unread_inputs(&conn, &t).unwrap();
+        assert_eq!(unread.len(), 1, "the follow-up must survive the report");
+        assert_eq!(unread[0].0, "inp_late");
+        // And the next assignment exists, so the follow-up is worked.
+        let (aid2, state) = assignment_for(&conn, &t).unwrap();
+        assert_ne!(aid, aid2, "the follow-up must start a new assignment");
+        assert_eq!(state, "pending");
+    }
+
+    #[test]
+    fn a_blocked_report_with_a_late_input_starts_a_worker() {
+        let mut conn = mem();
+        let r = receive(
+            &mut conn,
+            "cli",
+            "cli:main",
+            "me",
+            "rushd do the thing",
+            "2026-01-01T00:00:00Z",
+            json!({}),
+        )
+        .unwrap();
+        let t = r.decision.unwrap();
+        let (aid, _) = assignment_for(&conn, &t).unwrap();
+        conn.execute(
+            "INSERT INTO input(id,ticket,kind,text,at)
+             VALUES('inp_early',?1,'trigger','the first detail','2026-01-01T00:00:30Z')",
+            params![&t],
+        )
+        .unwrap();
+        let briefed: Vec<String> = unread_inputs(&conn, &t)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        conn.execute(
+            "INSERT INTO input(id,ticket,kind,text,at)
+             VALUES('inp_answer',?1,'trigger','use answer.txt','2026-01-01T00:01:00Z')",
+            params![&t],
+        )
+        .unwrap();
+        report(
+            &mut conn,
+            &t,
+            &aid,
+            "blocked",
+            "which file?",
+            Some("which file?"),
+            &briefed,
+        )
+        .unwrap();
+        // A blocked ticket stays open (I9): the answer must not sit unread.
+        assert_eq!(ticket(&conn, &t).unwrap().state, "open");
+        assert_eq!(unread_inputs(&conn, &t).unwrap().len(), 1);
+        let (aid2, state) = assignment_for(&conn, &t).unwrap();
+        assert_ne!(aid, aid2, "the answer must start a new assignment");
+        assert_eq!(state, "pending");
     }
 
     #[test]
@@ -1156,7 +1260,7 @@ mod tests {
         .unwrap();
         let t = r.decision.unwrap();
         let (aid, _) = assignment_for(&conn, &t).unwrap();
-        report(&mut conn, &t, &aid, "ready", "done", None).unwrap();
+        report(&mut conn, &t, &aid, "ready", "done", None, &[]).unwrap();
         assert_eq!(
             ticket(&conn, &t).unwrap().state,
             "open",
@@ -1373,7 +1477,7 @@ mod tests {
         .unwrap();
         let t = r.decision.unwrap();
         let (aid, _) = assignment_for(&conn, &t).unwrap();
-        report(&mut conn, &t, &aid, "ready", "done", None).unwrap();
+        report(&mut conn, &t, &aid, "ready", "done", None, &[]).unwrap();
         let aid2 = ensure_assignment(&conn, &t).unwrap();
         assert_ne!(aid, aid2, "two assignments cannot share an id");
     }
