@@ -21,6 +21,7 @@ does not lose work that was already acknowledged.
 - [Requirements](#requirements)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Rollback and backup](#rollback-and-backup)
 - [Brains](#brains)
 - [HTTP API](#http-api)
 - [Configuration](#configuration)
@@ -155,6 +156,36 @@ rushd poll --file ./inbox.log
 rushd poll --url https://example.com/feed --thread feed
 ```
 
+## Rollback and backup
+
+The store is one SQLite file with WAL sidecars, under `$RUSHD_HOME` (default
+`~/.rushd`). Nothing in v0.1 changes the schema, so an upgrade needs no
+migration: the new binary opens the old store as it is.
+
+**Before an upgrade** — stop the daemon, then copy the store:
+
+```sh
+rushd status                         # is a daemon running?
+cp -a ~/.rushd/rushd.db ~/.rushd/rushd.db.backup-$(date +%F)
+cp -a ~/.rushd/rushd.db-wal ~/.rushd/rushd.db.backup-$(date +%F)-wal 2>/dev/null || true
+cp -a ~/.rushd/rushd.db-shm ~/.rushd/rushd.db.backup-$(date +%F)-shm 2>/dev/null || true
+```
+
+**To roll back** — put the previous binary back and start it again:
+
+```sh
+make install                         # from the previous tag or commit
+rushd doctor --strict                # the store is still the right shape
+rushd serve
+```
+
+**If the store is the problem, not the binary** — stop the daemon, put the
+backup back over `rushd.db`, and run `rushd doctor --strict` before starting
+anything. The doctor names the row it objects to (see the I12 detail), and
+`docs/003-decisions.md` (D17) says what repairing that row costs: a deleted
+`instance.pid` row lets a second instance claim the store, and a deleted file
+offset re-reads the file from the start.
+
 ## Brains
 
 A brain spec is `<provider>[:<model>[@<base>]]`. The provider table fixes the
@@ -268,6 +299,13 @@ cargo run --release -- doctor --strict
 `make check` runs the full local gate, including the handoff freshness check and
 the harness plugin proof. Tests isolate state with `RUSHD_HOME`; they never touch
 `~/.rushd`.
+
+The end-to-end suite drives the real binary the way an operator does — the
+commands, the output, the failures. Run it with `./scripts/e2e.sh`; the guide
+is [docs/004-e2e-testing.md](docs/004-e2e-testing.md).
+
+The same journey against a real model — no mock anywhere — is opt-in, because
+it needs a provider and costs money: run it with `./scripts/e2e-real.sh`.
 
 ## Project layout
 

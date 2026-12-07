@@ -153,7 +153,10 @@ fn rest(args: &[String]) -> String {
 fn cmd_init() -> R<i32> {
     let home = config::home();
     std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(config::work_root())?;
+    let work = config::work_root();
+    std::fs::create_dir_all(&work)?;
+    // The work root holds what the worker writes: owner-only, like the store.
+    store::restrict(&work);
     let conn = open()?;
     let brain = config::brain_spec(&conn);
     println!("rushd home: {}", home.display());
@@ -324,14 +327,23 @@ fn cmd_ask(args: &[String]) -> R<i32> {
         loops::drain(&mut conn, 8, true)?;
         return Ok(0);
     }
-    let ticket = match &r.decision {
-        Some(t) => t.clone(),
-        None => {
+    let ticket = match (&r.decision, r.fanned.first()) {
+        (Some(ticket), _) => {
+            println!("ticket {}", kernel::short_ticket(ticket));
+            ticket.clone()
+        }
+        (None, Some(ticket)) => {
+            // A follow-up on a thread with an open ticket continues that
+            // ticket.  The operator must be told which one: otherwise the
+            // detail they added looks lost.
+            println!("continuing ticket {}", kernel::short_ticket(ticket));
+            ticket.clone()
+        }
+        (None, None) => {
             println!("no ticket: the trigger was not a request");
             return Ok(0);
         }
     };
-    println!("ticket {}", kernel::short_ticket(&ticket));
     loops::drain(&mut conn, 32, true)?;
     let replies: Vec<(String, String)> = {
         let mut st =
@@ -376,7 +388,23 @@ fn cmd_trigger(args: &[String]) -> R<i32> {
         r.eval,
         r.decision
     );
+    println!("{}", work_hint(&conn)?);
     Ok(0)
+}
+
+/// Where the queued work will run.  The trigger is recorded, but the work
+/// only runs when a daemon is running: the operator must be told which one.
+///
+/// The pid row is read strictly: a corrupt row is a store problem, and D17
+/// says it fails loudly instead of being papered over with a guess.
+fn work_hint(conn: &Connection) -> R<String> {
+    Ok(match store::kv_get_i64_strict(conn, "instance.pid")? {
+        Some(pid) if util::pid_alive(pid) => {
+            format!("work: queued; the daemon (pid {}) will run it", pid)
+        }
+        _ => "work: queued; no daemon is running, so it waits until one starts (run rushd serve)"
+            .to_string(),
+    })
 }
 
 fn cmd_poll(args: &[String]) -> R<i32> {
@@ -394,6 +422,7 @@ fn cmd_poll(args: &[String]) -> R<i32> {
     for r in got {
         println!("  {} · ticket={:?} eval={:?}", r.id, r.decision, r.eval);
     }
+    println!("{}", work_hint(&conn)?);
     Ok(0)
 }
 
@@ -428,6 +457,41 @@ fn cmd_status() -> R<i32> {
         count("SELECT COUNT(*) FROM ticket WHERE state='open'"),
         count("SELECT COUNT(*) FROM ticket WHERE state='ended'")
     );
+    // The outcomes of the ended tickets: a ticket that was stopped must read
+    // as "stopped", not only as gone.
+    let outcomes: Vec<(String, i64)> = {
+        let mut st = conn.prepare(
+            "SELECT COALESCE(outcome,'none'), COUNT(*) FROM ticket
+             WHERE state='ended' GROUP BY COALESCE(outcome,'none') ORDER BY 1",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if outcomes.is_empty() {
+        println!("outcomes:  none");
+    } else {
+        println!("outcomes:");
+        for (outcome, n) in outcomes {
+            println!("  {} {}", outcome, n);
+        }
+    }
+    // The assessor's decisions: a trigger that produced no ticket still has
+    // an answer.
+    let decisions: Vec<(String, i64)> = {
+        let mut st = conn.prepare(
+            "SELECT outcome, COUNT(*) FROM decision GROUP BY outcome ORDER BY outcome",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if decisions.is_empty() {
+        println!("decisions: none");
+    } else {
+        println!("decisions:");
+        for (outcome, n) in decisions {
+            println!("  {} {}", outcome, n);
+        }
+    }
     println!("reports:   {}", count("SELECT COUNT(*) FROM report"));
     println!("memories:  {}", count("SELECT COUNT(*) FROM memory"));
     println!("effects:   {due} due / {running} running / {failed} failed");

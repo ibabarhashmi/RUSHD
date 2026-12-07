@@ -317,7 +317,9 @@ DOCTOR=$("$BIN" doctor --strict 2>&1)
 kill -TERM $SP 2>/dev/null
 wait $SP 2>/dev/null
 echo "$DOCTOR" | grep -E "I9|assignment" | sed 's/^/           /'
-if echo "$DOCTOR" | grep -q "I9"; then
+# The doctor prints a line for every check, so "I9" alone also matches the
+# passing line.  Only the failing line is a defect.
+if echo "$DOCTOR" | grep -q "FAIL  I9"; then
   confirmed "P10 the follow-up sits unread: the ticket has no live assignment and doctor reports I9"
 else
   clear "P10 the follow-up did not strand the ticket"
