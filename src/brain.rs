@@ -319,6 +319,8 @@ impl Brain for CliBrain {
         let out = Command::new(&program)
             .args(&cmd)
             .stdin(Stdio::null())
+            .env_remove("RUSHD_TOKEN")
+            .env_remove("RUSHD_BRAIN_CMD")
             .output()
             .map_err(|e| crate::Error::Msg(format!("brain `{}` not runnable: {}", program, e)))?;
         if !out.status.success() {
@@ -637,6 +639,13 @@ impl HttpBrain {
         crate::store::restrict(&cfg_path);
 
         let mut cmd = Command::new("curl");
+        // The key travels in the restricted config file, not in the child's
+        // environment: curl needs neither the provider keys nor the door token.
+        for p in crate::config::PROVIDERS {
+            cmd.env_remove(p.key_env);
+        }
+        cmd.env_remove("RUSHD_TOKEN");
+        cmd.env_remove("RUSHD_BRAIN_CMD");
         cmd.args([
             "-sS",
             "-X",

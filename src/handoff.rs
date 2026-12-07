@@ -347,6 +347,8 @@ pub fn write(root: &Path) -> R<(String, PathBuf)> {
     let text = render(&facts);
     let path = root.join(HANDOFF);
     std::fs::write(&path, &text)?;
+    // The handoff names tickets, files and decisions: owner-only.
+    crate::store::restrict(&path);
     Ok((text, path))
 }
 
