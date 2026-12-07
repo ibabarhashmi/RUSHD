@@ -347,12 +347,33 @@ impl Knobs {
     };
 }
 
+/// The wire format a provider speaks.
+///
+/// Two formats, and the compiler knows which one: `openai` is
+/// `/chat/completions`, `anthropic` is `/messages`.  An unknown format is
+/// refused when the brain is built, not when it is first used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    OpenAi,
+    Anthropic,
+}
+
+impl Dialect {
+    /// Read a dialect from its name.  An unknown name is refused.
+    pub fn parse(name: &str) -> crate::Res<Dialect> {
+        match name {
+            "openai" => Ok(Dialect::OpenAi),
+            "anthropic" => Ok(Dialect::Anthropic),
+            other => crate::die(format!("unknown brain dialect: {}", other)),
+        }
+    }
+}
+
 /// One model provider.
 ///
-/// `dialect` says which wire format the provider speaks: `openai` is
-/// `/chat/completions`, `anthropic` is `/messages`.  `key_env` names the env
-/// var holding the API key; empty means the provider needs none (a local
-/// server).  `base_env` may override the default endpoint.
+/// `dialect` says which wire format the provider speaks.  `key_env` names
+/// the env var holding the API key; empty means the provider needs none (a
+/// local server).  `base_env` may override the default endpoint.
 ///
 /// The request knobs belong to the row because they are model-dependent: a
 /// reasoning model rejects `temperature`, and a thinking model needs room
@@ -360,7 +381,7 @@ impl Knobs {
 #[derive(Clone, Copy, Debug)]
 pub struct Provider {
     pub kind: &'static str,
-    pub dialect: &'static str,
+    pub dialect: Dialect,
     pub default_model: &'static str,
     pub default_base: &'static str,
     pub key_env: &'static str,
@@ -380,7 +401,7 @@ pub const ANTHROPIC_MAX_TOKENS: u32 = 16000;
 pub const PROVIDERS: &[Provider] = &[
     Provider {
         kind: "openai",
-        dialect: "openai",
+        dialect: Dialect::OpenAi,
         default_model: "gpt-6.2-sol",
         default_base: "https://api.openai.com/v1",
         key_env: "OPENAI_API_KEY",
@@ -390,7 +411,7 @@ pub const PROVIDERS: &[Provider] = &[
     },
     Provider {
         kind: "ollama",
-        dialect: "openai",
+        dialect: Dialect::OpenAi,
         default_model: "llama3.1",
         default_base: "http://127.0.0.1:11434/v1",
         key_env: "",
@@ -405,7 +426,7 @@ pub const PROVIDERS: &[Provider] = &[
         // LiteLLM) that needs no key.  `ollama` keeps its own name because
         // it is the common case; `local` says "any of them".
         kind: "local",
-        dialect: "openai",
+        dialect: Dialect::OpenAi,
         default_model: "llama3.1",
         default_base: "http://127.0.0.1:8000/v1",
         key_env: "",
@@ -417,7 +438,7 @@ pub const PROVIDERS: &[Provider] = &[
     },
     Provider {
         kind: "nvidia",
-        dialect: "openai",
+        dialect: Dialect::OpenAi,
         // The model the operator runs. A retired model is a one-line change in
         // this row; the adapter turns the provider's status into a failed turn.
         default_model: "minimaxai/minimax-m3.1-flash",
@@ -434,7 +455,7 @@ pub const PROVIDERS: &[Provider] = &[
     },
     Provider {
         kind: "gemini",
-        dialect: "openai",
+        dialect: Dialect::OpenAi,
         // Gemini 4 thinks by default and takes no temperature.
         default_model: "gemini-4-hydrogen",
         default_base: "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -445,7 +466,7 @@ pub const PROVIDERS: &[Provider] = &[
     },
     Provider {
         kind: "anthropic",
-        dialect: "anthropic",
+        dialect: Dialect::Anthropic,
         default_model: "claude-sonnet-5-5",
         default_base: "https://api.anthropic.com/v1",
         key_env: "ANTHROPIC_API_KEY",
@@ -632,7 +653,7 @@ mod tests {
             )
         );
         let p = provider("nvidia").unwrap();
-        assert_eq!(p.dialect, "openai");
+        assert_eq!(p.dialect, Dialect::OpenAi);
         assert_eq!(p.key_env, "NVIDIA_API_KEY");
     }
 
@@ -689,11 +710,7 @@ mod tests {
     fn every_provider_row_is_complete() {
         for p in PROVIDERS {
             assert!(!p.kind.is_empty());
-            assert!(
-                p.dialect == "openai" || p.dialect == "anthropic",
-                "{} speaks an unknown dialect",
-                p.kind
-            );
+            // The dialect is an enum: it cannot be an unknown one.
             assert!(
                 !p.default_model.is_empty(),
                 "{} has no default model",
@@ -711,7 +728,7 @@ mod tests {
     #[test]
     fn local_provider_no_api_key() {
         let p = provider("local").unwrap();
-        assert_eq!(p.dialect, "openai");
+        assert_eq!(p.dialect, Dialect::OpenAi);
         assert_eq!(p.key_env, "");
         let (k, m, b) = parse_brain("local:qwen2.5@http://127.0.0.1:8000/v1").unwrap();
         assert_eq!(

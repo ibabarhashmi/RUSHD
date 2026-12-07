@@ -541,17 +541,15 @@ fn kill_group(pgid: i32) {
 }
 
 /// The one place a worker's `finish` becomes a report.
-pub fn finish_args(args: &Value) -> (String, String, Option<String>) {
+///
+/// A kind the contract does not name is not an error here: the worker may
+/// have made it up, and a worker that cannot name its outcome is waiting.
+pub fn finish_args(args: &Value) -> (crate::kernel::ReportKind, String, Option<String>) {
     let kind = args
         .get("kind")
         .and_then(|v| v.as_str())
-        .unwrap_or("waiting")
-        .to_string();
-    let kind = if crate::kernel::REPORT_KINDS.contains(&kind.as_str()) {
-        kind
-    } else {
-        "waiting".to_string()
-    };
+        .and_then(crate::kernel::ReportKind::parse)
+        .unwrap_or(crate::kernel::ReportKind::Waiting);
     let text = args
         .get("text")
         .and_then(|v| v.as_str())
