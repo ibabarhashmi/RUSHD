@@ -47,8 +47,14 @@ fn the_run_starts_on_the_real_brain() {
     assert!(init.contains("rushd home:"), "init:\n{}", init);
     assert!(init.contains("store:"), "init:\n{}", init);
     assert!(init.contains("work:"), "init:\n{}", init);
-    assert!(home.dir.join("rushd.db").is_file(), "init must create the store");
-    assert!(home.dir.join("work").is_dir(), "init must create the work root");
+    assert!(
+        home.dir.join("rushd.db").is_file(),
+        "init must create the store"
+    );
+    assert!(
+        home.dir.join("work").is_dir(),
+        "init must create the work root"
+    );
 
     // brain set: the spec round-trips, and it is the provider's.
     let set = home.bounded_ok(&["brain", "set", &spec], LOCAL_DEADLINE);
@@ -102,7 +108,11 @@ fn the_run_starts_on_the_real_brain() {
 
     // status: the brain is the real one, nothing failed, nothing is wrong.
     let status = home.bounded_ok(&["status"], LOCAL_DEADLINE);
-    assert!(status.contains(&format!("brain:     {}", spec)), "status:\n{}", status);
+    assert!(
+        status.contains(&format!("brain:     {}", spec)),
+        "status:\n{}",
+        status
+    );
     assert!(status.contains("0 failed"), "status:\n{}", status);
     assert!(status.contains("problems:  none"), "status:\n{}", status);
     report_scenario(&home, "the_run_starts_on_the_real_brain", started);
@@ -133,11 +143,7 @@ fn the_provider_without_a_key_fails_loudly() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        report_scenario(
-            &home,
-            "the_provider_without_a_key_fails_loudly",
-            started,
-        );
+        report_scenario(&home, "the_provider_without_a_key_fails_loudly", started);
         return;
     };
 
@@ -189,7 +195,9 @@ fn blocks_in(text: &str) -> Vec<String> {
             .filter(|c| c.is_ascii_digit() || *c == '-')
             .collect();
         if cleaned.contains('-')
-            && cleaned.split('-').all(|part| !part.is_empty() && part.parse::<i64>().is_ok())
+            && cleaned
+                .split('-')
+                .all(|part| !part.is_empty() && part.parse::<i64>().is_ok())
             && !ids.contains(&cleaned)
         {
             ids.push(cleaned);
@@ -361,7 +369,11 @@ fn a_followup_continues_the_open_ticket() {
         WORK_DEADLINE,
     );
     let short = ticket_of(&first);
-    assert!(!short.is_empty(), "the first ask must name a ticket:\n{}", first);
+    assert!(
+        !short.is_empty(),
+        "the first ask must name a ticket:\n{}",
+        first
+    );
     let ticket = full_ticket(&short);
     let before = home.bounded_ok(&["status"], LOCAL_DEADLINE);
 
@@ -453,10 +465,20 @@ fn two_tickets_work_in_their_own_directories() {
     );
     let one = full_ticket(&ticket_of(&first));
     let two = full_ticket(&ticket_of(&second));
-    assert!(one != two && !one.is_empty() && !two.is_empty(), "two tickets:\n{}\n{}", first, second);
+    assert!(
+        one != two && !one.is_empty() && !two.is_empty(),
+        "two tickets:\n{}\n{}",
+        first,
+        second
+    );
 
     let dirs = work_dirs(&home);
-    assert_eq!(dirs.len(), 2, "two tickets, two work directories: {:?}", dirs);
+    assert_eq!(
+        dirs.len(),
+        2,
+        "two tickets, two work directories: {:?}",
+        dirs
+    );
     let files = written(&home, "answer.txt");
     assert_eq!(files.len(), 2, "one file per ticket: {:?}", files);
     let bodies: Vec<String> = files
@@ -526,9 +548,18 @@ fn the_worker_can_finish_with_any_report_kind() {
             .filter(|(purpose, _)| purpose == "attention")
             .count();
         match kind {
-            Some("ready") => assert_eq!(results.len(), 1, "a ready report writes one result:\n{}", out),
+            Some("ready") => assert_eq!(
+                results.len(),
+                1,
+                "a ready report writes one result:\n{}",
+                out
+            ),
             Some("blocked") | Some("failed") => {
-                assert_eq!(attention, 1, "a blocked report asks for attention:\n{}", out)
+                assert_eq!(
+                    attention, 1,
+                    "a blocked report asks for attention:\n{}",
+                    out
+                )
             }
             Some("waiting") | Some("progress") | Some("dropped") | None => {
                 assert_eq!(results.len(), 0, "this report writes no reply:\n{}", out);
@@ -628,7 +659,13 @@ fn the_worker_uses_its_file_tools() {
         transcript(&home)
     );
     let files = written(&home, "answer.txt");
-    assert_eq!(files.len(), 1, "one file:\n{}\nmodel turns:\n{}", out, transcript(&home));
+    assert_eq!(
+        files.len(),
+        1,
+        "one file:\n{}\nmodel turns:\n{}",
+        out,
+        transcript(&home)
+    );
     let body = std::fs::read_to_string(&files[0]).unwrap_or_default();
     assert!(
         body.contains(&format!("{}-edited", MARKER)),
@@ -675,7 +712,13 @@ fn the_worker_uses_its_memory_and_fetch_tools() {
         transcript(&home)
     );
     let files = written(&home, "fetched.txt");
-    assert_eq!(files.len(), 1, "one file:\n{}\nmodel turns:\n{}", out, transcript(&home));
+    assert_eq!(
+        files.len(),
+        1,
+        "one file:\n{}\nmodel turns:\n{}",
+        out,
+        transcript(&home)
+    );
     let body = std::fs::read_to_string(&files[0]).unwrap_or_default();
     assert!(
         body.contains('x'),
@@ -696,7 +739,9 @@ fn the_worker_brief_carries_the_real_memory() {
         .to_string();
     let out = home.bounded_ok(&["ask", &request], WORK_DEADLINE);
     let results = results_for(&home, &full_ticket(&ticket_of(&out)));
-    let echoed = results.iter().any(|fields| fields.join("\t").contains(MARKER));
+    let echoed = results
+        .iter()
+        .any(|fields| fields.join("\t").contains(MARKER));
     assert!(
         echoed,
         "the next worker must see the memory ({}):\n{}\nmodel turns:\n{}",
@@ -737,7 +782,11 @@ fn a_ticket_waits_for_a_person_who_does_not_answer() {
     // The aar counts it as a backlog.
     let aar = home.bounded_ok(&["aar"], LOCAL_DEADLINE);
     assert!(aar.contains("After Action Review"), "aar:\n{}", aar);
-    report_scenario(&home, "a_ticket_waits_for_a_person_who_does_not_answer", started);
+    report_scenario(
+        &home,
+        "a_ticket_waits_for_a_person_who_does_not_answer",
+        started,
+    );
 }
 
 #[test]
@@ -770,7 +819,10 @@ fn a_followup_during_active_work_reaches_the_next_worker() {
         running_assignments(&home) > 0
     });
     assert!(in_flight, "the daemon must start the work:\n{}", first);
-    let follow = format!("also write {} into follow.txt and finish with kind=ready", MARKER);
+    let follow = format!(
+        "also write {} into follow.txt and finish with kind=ready",
+        MARKER
+    );
     let follow_out = home.bounded_ok(&["trigger", &follow], LOCAL_DEADLINE);
     assert!(follow_out.contains("trigger "), "trigger:\n{}", follow_out);
 
@@ -789,5 +841,9 @@ fn a_followup_during_active_work_reaches_the_next_worker() {
         transcript(&home)
     );
     drop(daemon);
-    report_scenario(&home, "a_followup_during_active_work_reaches_the_next_worker", started);
+    report_scenario(
+        &home,
+        "a_followup_during_active_work_reaches_the_next_worker",
+        started,
+    );
 }

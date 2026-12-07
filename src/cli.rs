@@ -478,9 +478,8 @@ fn cmd_status() -> R<i32> {
     // The assessor's decisions: a trigger that produced no ticket still has
     // an answer.
     let decisions: Vec<(String, i64)> = {
-        let mut st = conn.prepare(
-            "SELECT outcome, COUNT(*) FROM decision GROUP BY outcome ORDER BY outcome",
-        )?;
+        let mut st = conn
+            .prepare("SELECT outcome, COUNT(*) FROM decision GROUP BY outcome ORDER BY outcome")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };

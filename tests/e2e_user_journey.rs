@@ -792,11 +792,7 @@ fn the_assessors_decision_is_visible_in_the_status() {
     let decided = wait_until(Duration::from_secs(30), || {
         home.count("SELECT COUNT(*) FROM decision") > 0
     });
-    assert!(
-        decided,
-        "the assessor must decide:\n{}",
-        door.daemon.log()
-    );
+    assert!(decided, "the assessor must decide:\n{}", door.daemon.log());
     drop(door);
 
     let status = home.ok(&["status"]);
@@ -844,7 +840,9 @@ fn a_stopped_ticket_is_visible_in_the_status() {
     // A line of its own: the home path in the status contains the tag, so a
     // bare `contains("stopped")` would pass without any outcome line.
     assert!(
-        status.lines().any(|l| l.trim_start().starts_with("stopped")),
+        status
+            .lines()
+            .any(|l| l.trim_start().starts_with("stopped")),
         "the status must show the outcome:\n{}",
         status
     );

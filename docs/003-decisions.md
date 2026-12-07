@@ -733,3 +733,15 @@ work root holds the files the worker wrote. `DELETE` alone leaves those bytes
 readable in the database's free pages, and SQLite's default temp store writes
 query spills to `/tmp`. A `cli:` harness or a helper process has no business
 seeing the door's shared secret either.
+
+## D25 — A closed set is an enum, not a string
+
+**Decision.** The wire format a provider speaks (`Dialect`) and the outcome a
+worker reports (`ReportKind`) are enums. The code holds the enum; the store
+and the wire keep the name.
+
+**Why.** A report kind was a bare string at every call site, so the compiler
+could not tell `ReportKind::Ready` from a typo, and an unknown kind was
+caught at runtime, after the worker had already finished its turn. The enum
+makes the illegal states unrepresentable: the kind is checked where it is
+parsed, not where it is used.

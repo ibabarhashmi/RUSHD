@@ -9,9 +9,47 @@ use crate::util;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-pub const REPORT_KINDS: [&str; 6] = [
-    "progress", "waiting", "ready", "blocked", "failed", "dropped",
-];
+/// What a worker's turn ended with.
+///
+/// The six kinds the contract names.  The store keeps the name; the code
+/// keeps the enum, so a kind is never a bare string that can be misspelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportKind {
+    Progress,
+    Waiting,
+    Ready,
+    Blocked,
+    Failed,
+    Dropped,
+}
+
+impl ReportKind {
+    /// The name the store and the wire use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReportKind::Progress => "progress",
+            ReportKind::Waiting => "waiting",
+            ReportKind::Ready => "ready",
+            ReportKind::Blocked => "blocked",
+            ReportKind::Failed => "failed",
+            ReportKind::Dropped => "dropped",
+        }
+    }
+
+    /// Read a kind from its name.  An unknown name is `None`: the caller
+    /// decides what an unknown kind means.
+    pub fn parse(name: &str) -> Option<ReportKind> {
+        Some(match name {
+            "progress" => ReportKind::Progress,
+            "waiting" => ReportKind::Waiting,
+            "ready" => ReportKind::Ready,
+            "blocked" => ReportKind::Blocked,
+            "failed" => ReportKind::Failed,
+            "dropped" => ReportKind::Dropped,
+            _ => return None,
+        })
+    }
+}
 
 /// A queued reply: id, ticket, purpose, channel, text.
 pub type ReplyRow = (String, String, String, String, String);
@@ -698,11 +736,24 @@ pub fn ticket_stage(conn: &Connection, id: &str) -> R<String> {
         )
         .ok();
     let stage = match (&latest, assignment.as_deref()) {
-        (Some((kind, q)), _) if q.is_some() && kind != "ready" => "person/answer",
-        (Some((kind, _)), _) if kind == "ready" => "person/review",
-        (Some((kind, _)), _) if kind == "blocked" || kind == "failed" => "person/blocked",
+        (Some((kind, q)), _)
+            if q.is_some() && ReportKind::parse(kind) != Some(ReportKind::Ready) =>
+        {
+            "person/answer"
+        }
+        (Some((kind, _)), _) if ReportKind::parse(kind) == Some(ReportKind::Ready) => {
+            "person/review"
+        }
+        (Some((kind, _)), _)
+            if matches!(
+                ReportKind::parse(kind),
+                Some(ReportKind::Blocked) | Some(ReportKind::Failed)
+            ) =>
+        {
+            "person/blocked"
+        }
         (_, Some("pending")) | (_, None) => "working/queued",
-        (Some((kind, _)), _) if kind == "waiting" => "idle",
+        (Some((kind, _)), _) if ReportKind::parse(kind) == Some(ReportKind::Waiting) => "idle",
         _ => "working",
     };
     conn.execute("UPDATE ticket SET stage=?2 WHERE id=?1", params![id, stage])?;
@@ -739,23 +790,23 @@ pub fn report(
     conn: &mut Connection,
     ticket_id: &str,
     assignment: &str,
-    kind: &str,
+    kind: ReportKind,
     text: &str,
     question: Option<&str>,
     taken: &[String],
 ) -> R<()> {
-    if !REPORT_KINDS.contains(&kind) {
-        return crate::die(format!(
-            "unknown report kind: {} (one of {})",
-            kind,
-            REPORT_KINDS.join(", ")
-        ));
-    }
     let t = ticket(conn, ticket_id)?;
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO report(ticket,assignment,kind,text,question,at) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![ticket_id, assignment, kind, text, question, util::now()],
+        params![
+            ticket_id,
+            assignment,
+            kind.as_str(),
+            text,
+            question,
+            util::now()
+        ],
     )?;
     tx.execute(
         "UPDATE assignment SET state='ended', ended_at=?2 WHERE id=?1",
@@ -768,21 +819,25 @@ pub fn report(
     if !taken.is_empty() {
         mark_inputs_read(&tx, taken)?;
     }
-    let note_text = format!("ticket {} reported {}", short_ticket(ticket_id), kind);
+    let note_text = format!(
+        "ticket {} reported {}",
+        short_ticket(ticket_id),
+        kind.as_str()
+    );
     note(&tx, &t.scope, &note_text)?;
 
     match kind {
-        "ready" => {
+        ReportKind::Ready => {
             queue_reply(&tx, ticket_id, None, "result", &t.thread, text)?;
         }
-        "blocked" | "failed" => {
+        ReportKind::Blocked | ReportKind::Failed => {
             let msg = match question {
                 Some(q) => format!("{} — {}", util::clip(text, 600), q),
                 None => util::clip(text, 800),
             };
             queue_reply(&tx, ticket_id, None, "attention", &t.thread, &msg)?;
         }
-        "dropped" => {
+        ReportKind::Dropped => {
             end_ticket(&tx, ticket_id, "dropped")?;
         }
         _ => {}
@@ -809,7 +864,7 @@ pub fn report(
         &tx,
         "report.recorded",
         Some(ticket_id),
-        json!({"kind": kind}),
+        json!({"kind": kind.as_str()}),
     )?;
     tx.commit()?;
     ticket_stage(conn, ticket_id)?;
@@ -1143,7 +1198,16 @@ mod tests {
         .unwrap();
         let t = r.decision.unwrap();
         let (aid, _) = assignment_for(&conn, &t).unwrap();
-        report(&mut conn, &t, &aid, "ready", "done: the thing exists", None, &[]).unwrap();
+        report(
+            &mut conn,
+            &t,
+            &aid,
+            ReportKind::Ready,
+            "done: the thing exists",
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(ticket_stage(&conn, &t).unwrap(), "person/review");
         assert_eq!(queued_replies(&conn, 10).unwrap().len(), 2); // ack + result
     }
@@ -1184,7 +1248,16 @@ mod tests {
             params![&t],
         )
         .unwrap();
-        report(&mut conn, &t, &aid, "ready", "done", None, &briefed).unwrap();
+        report(
+            &mut conn,
+            &t,
+            &aid,
+            ReportKind::Ready,
+            "done",
+            None,
+            &briefed,
+        )
+        .unwrap();
         // The late input is still unread: it belongs to the next worker.
         let unread = unread_inputs(&conn, &t).unwrap();
         assert_eq!(unread.len(), 1, "the follow-up must survive the report");
@@ -1231,7 +1304,7 @@ mod tests {
             &mut conn,
             &t,
             &aid,
-            "blocked",
+            ReportKind::Blocked,
             "which file?",
             Some("which file?"),
             &briefed,
@@ -1260,7 +1333,7 @@ mod tests {
         .unwrap();
         let t = r.decision.unwrap();
         let (aid, _) = assignment_for(&conn, &t).unwrap();
-        report(&mut conn, &t, &aid, "ready", "done", None, &[]).unwrap();
+        report(&mut conn, &t, &aid, ReportKind::Ready, "done", None, &[]).unwrap();
         assert_eq!(
             ticket(&conn, &t).unwrap().state,
             "open",
@@ -1477,7 +1550,7 @@ mod tests {
         .unwrap();
         let t = r.decision.unwrap();
         let (aid, _) = assignment_for(&conn, &t).unwrap();
-        report(&mut conn, &t, &aid, "ready", "done", None, &[]).unwrap();
+        report(&mut conn, &t, &aid, ReportKind::Ready, "done", None, &[]).unwrap();
         let aid2 = ensure_assignment(&conn, &t).unwrap();
         assert_ne!(aid, aid2, "two assignments cannot share an id");
     }
