@@ -205,6 +205,14 @@ pub fn emit(
     Ok(())
 }
 
+/// Count the rows a query counts.
+///
+/// One place reads a count, so a count that cannot be read is an error and
+/// not a silent zero.
+pub fn count(conn: &Connection, sql: &str) -> R<i64> {
+    Ok(conn.query_row(sql, [], |r| r.get(0))?)
+}
+
 pub fn kv_get(conn: &Connection, k: &str) -> Option<serde_json::Value> {
     conn.query_row("SELECT v FROM kv WHERE k=?1", params![k], |r| {
         r.get::<_, String>(0)
@@ -372,12 +380,6 @@ pub fn db_path() -> PathBuf {
     crate::config::db_path()
 }
 
-/// Count helper used by tests and doctor.
-pub fn count(conn: &Connection, table: &str) -> i64 {
-    let sql = format!("SELECT COUNT(*) FROM {}", table);
-    conn.query_row(&sql, [], |r| r.get(0)).unwrap_or(0)
-}
-
 /// Keep the store bounded.  Tool output and transcripts are working memory,
 /// not the permanent log: past the window they are noise.  The memory log is
 /// append-only and is never touched (I1).
@@ -398,6 +400,11 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(DDL_FOR_TESTS).unwrap();
         conn
+    }
+
+    /// The rows a query counts, in one line: an assertion reads as one line.
+    fn rows(conn: &Connection, sql: &str) -> i64 {
+        count(conn, sql).unwrap()
     }
 
     #[test]
@@ -427,9 +434,7 @@ mod tests {
         // An idle daemon must not pay for a durable write on every pass.
         let mut conn = mem();
         clear_problem(&mut conn, "stuck", "ticket-a").unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
-            .unwrap();
+        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
         assert_eq!(rows, 0, "nothing to clear, nothing written");
     }
 
@@ -440,9 +445,7 @@ mod tests {
         let mut conn = mem();
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
-            .unwrap();
+        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
         assert_eq!(rows, 1, "one row per fault");
     }
 
@@ -459,9 +462,7 @@ mod tests {
             "the provider answered 500 again",
         )
         .unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
-            .unwrap();
+        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
         let text: String = conn
             .query_row("SELECT text FROM problem WHERE cleared=0", [], |r| r.get(0))
             .unwrap();
@@ -479,9 +480,7 @@ mod tests {
         let mut conn = mem();
         problem_once(&mut conn, "effect", "a:1", "the disk is full").unwrap();
         problem_once(&mut conn, "effect", "b:2", "the disk is full").unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
-            .unwrap();
+        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
         assert_eq!(rows, 2, "the reference is part of the fault");
     }
 
@@ -492,21 +491,11 @@ mod tests {
         let mut conn = mem();
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
         clear_problems(&mut conn, "pass").unwrap();
-        let open: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
         assert_eq!(open, 0, "a cleared fault is not open");
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
-        let open: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        let total: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
-            .unwrap();
+        let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
+        let total = rows(&conn, "SELECT COUNT(*) FROM problem");
         assert_eq!(open, 1, "the recurring fault is open again");
         assert_eq!(total, 2, "the recurrence is a fresh row");
     }
@@ -517,11 +506,7 @@ mod tests {
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
         problem_once(&mut conn, "effect", "a:1", "the disk is full").unwrap();
         clear_problems(&mut conn, "pass").unwrap();
-        let open: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
         assert_eq!(open, 1, "only the named code is cleared");
     }
 
@@ -576,7 +561,7 @@ mod tests {
         )
         .unwrap();
         retention(&conn, 30).unwrap();
-        assert_eq!(count(&conn, "memory"), 1);
+        assert_eq!(rows(&conn, "SELECT COUNT(*) FROM memory"), 1);
     }
 
     #[test]
@@ -588,7 +573,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(retention(&conn, 30).unwrap(), (0, 0));
-        assert_eq!(count(&conn, "blob"), 1);
+        assert_eq!(rows(&conn, "SELECT COUNT(*) FROM blob"), 1);
     }
 
     #[test]
