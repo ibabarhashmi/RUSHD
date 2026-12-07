@@ -576,11 +576,12 @@ fn brain_tmp_dir() -> std::path::PathBuf {
 /// `dialect` says which wire format the provider speaks (`openai` or
 /// `anthropic`); `key_env` names the env var holding the API key, empty when
 /// the provider needs none.
+#[derive(Debug)]
 pub struct HttpBrain {
     kind: String,
     model: String,
     base: String,
-    dialect: String,
+    dialect: config::Dialect,
     key_env: String,
     /// The request knobs this provider's model takes.
     knobs: config::Knobs,
@@ -588,21 +589,38 @@ pub struct HttpBrain {
 
 impl HttpBrain {
     /// Build a brain from a provider row and the resolved model and base.
+    /// The dialect is one of the two the product speaks: the compiler says
+    /// so, and no third format can reach the wire.
     pub fn new(
         kind: impl Into<String>,
         model: impl Into<String>,
         base: impl Into<String>,
-        dialect: impl Into<String>,
+        dialect: config::Dialect,
         key_env: impl Into<String>,
     ) -> Self {
         HttpBrain {
             kind: kind.into(),
             model: model.into(),
             base: base.into(),
-            dialect: dialect.into(),
+            dialect,
             key_env: key_env.into(),
             knobs: config::Knobs::NONE,
         }
+    }
+
+    /// Build a brain from a dialect's name.  An unknown name is refused
+    /// here, not on the first call.
+    pub fn from_name(
+        kind: impl Into<String>,
+        model: impl Into<String>,
+        base: impl Into<String>,
+        dialect: &str,
+        key_env: impl Into<String>,
+    ) -> crate::Res<Self> {
+        Ok(HttpBrain {
+            dialect: config::Dialect::parse(dialect)?,
+            ..HttpBrain::new(kind, model, base, config::Dialect::OpenAi, key_env)
+        })
     }
 
     /// Build a brain from a provider row, with the row's request knobs.
@@ -615,7 +633,7 @@ impl HttpBrain {
             kind: provider.kind.into(),
             model: model.into(),
             base: base.into(),
-            dialect: provider.dialect.into(),
+            dialect: provider.dialect,
             key_env: provider.key_env.into(),
             knobs: provider.knobs,
         }
@@ -753,8 +771,8 @@ impl Brain for HttpBrain {
         // travels as the user message.
         let policy = render_system(system, tools);
         let conversation = render_conversation(msgs);
-        match self.dialect.as_str() {
-            "anthropic" => {
+        match self.dialect {
+            config::Dialect::Anthropic => {
                 // The anthropic body carries `max_tokens` and nothing else;
                 // a knob it cannot send would be a silent change to the
                 // request, so the turn fails instead.
@@ -779,7 +797,7 @@ impl Brain for HttpBrain {
                 })?;
                 answer_or_fail(&text)
             }
-            "openai" => {
+            config::Dialect::OpenAi => {
                 let body = openai_compat_body(&self.model, &policy, &conversation, self.knobs);
                 let v = self.post(
                     &chat_url(&self.base)?,
@@ -791,7 +809,6 @@ impl Brain for HttpBrain {
                 })?;
                 answer_or_fail(&text)
             }
-            other => crate::die(format!("unknown brain dialect: {}", other)),
         }
     }
     fn name(&self) -> String {
@@ -880,7 +897,13 @@ mod tests {
         let p = config::provider("anthropic").unwrap();
         assert_eq!(p.knobs.max_tokens, Some(config::ANTHROPIC_MAX_TOKENS));
         // A brain built without a row uses the same budget.
-        let brain = HttpBrain::new("anthropic", "m", "https://example.com/v1", "anthropic", "K");
+        let brain = HttpBrain::new(
+            "anthropic",
+            "m",
+            "https://example.com/v1",
+            config::Dialect::Anthropic,
+            "K",
+        );
         assert_eq!(brain.knobs.max_tokens, None);
         assert_eq!(
             brain
@@ -1488,7 +1511,7 @@ mod tests {
         // request, so the turn fails instead.
         let p = config::Provider {
             kind: "anthropic",
-            dialect: "anthropic",
+            dialect: config::Dialect::Anthropic,
             default_model: "claude-sonnet-5-5",
             default_base: "https://api.anthropic.com/v1",
             key_env: "ANTHROPIC_API_KEY",
@@ -1506,8 +1529,8 @@ mod tests {
 
     #[test]
     fn an_unknown_dialect_is_refused() {
-        let brain = HttpBrain::new("weird", "m", "http://127.0.0.1:1/v1", "gemini-2", "");
-        let err = brain.step("SYSTEM", &[Msg::user("hi")], &[]).unwrap_err();
+        let err = HttpBrain::from_name("weird", "m", "http://127.0.0.1:1/v1", "gemini-2", "")
+            .unwrap_err();
         assert!(
             err.to_string().contains("unknown brain dialect"),
             "wrong error: {}",
@@ -1540,8 +1563,13 @@ mod tests {
             let addr = *addr;
             let env = envs[i].clone();
             handles.push(std::thread::spawn(move || {
-                let brain =
-                    HttpBrain::new("nvidia", "m", format!("http://{}/v1", addr), "openai", env);
+                let brain = HttpBrain::new(
+                    "nvidia",
+                    "m",
+                    format!("http://{}/v1", addr),
+                    config::Dialect::OpenAi,
+                    env,
+                );
                 brain.step("SYSTEM", &[Msg::user("hi")], &[]).unwrap()
             }));
         }

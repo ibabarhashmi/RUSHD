@@ -70,7 +70,7 @@ pub fn run_worker(
                     conn,
                     ticket,
                     assignment,
-                    "failed",
+                    kernel::ReportKind::Failed,
                     &format!("brain error: {}", e),
                     None,
                     &input_ids,
@@ -86,7 +86,15 @@ pub fn run_worker(
         )?;
         if step.tool == "finish" {
             let (kind, text, question) = tools::finish_args(&step.args);
-            kernel::report(conn, ticket, assignment, &kind, &text, question.as_deref(), &input_ids)?;
+            kernel::report(
+                conn,
+                ticket,
+                assignment,
+                kind,
+                &text,
+                question.as_deref(),
+                &input_ids,
+            )?;
             finished = true;
             break;
         }
@@ -124,7 +132,7 @@ pub fn run_worker(
             conn,
             ticket,
             assignment,
-            "failed",
+            kernel::ReportKind::Failed,
             &format!("turn budget exhausted after {} turns; no finish", turns),
             Some("Should this continue with a bigger budget, or stop?"),
             &input_ids,
@@ -186,7 +194,7 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
                                 &mut c,
                                 &ticket2,
                                 &assignment2,
-                                "failed",
+                                kernel::ReportKind::Failed,
                                 &format!("worker crashed: {}", err),
                                 None,
                                 &[],
@@ -592,7 +600,7 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
                 conn,
                 &ticket,
                 &assignment,
-                "failed",
+                kernel::ReportKind::Failed,
                 &format!("watchdog: {} ({})", why, assignment),
                 Some("Should this be retried?"),
                 &[],
