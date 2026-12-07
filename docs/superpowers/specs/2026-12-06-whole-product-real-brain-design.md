@@ -469,17 +469,24 @@ main
 Commit order inside the branch:
 
 1. `test: the whole-product harness: transcript, stub server, key-free run`
-2. `test: the whole-product journey: eight areas, 40 scenarios`
-3. `test: the operator's day: one store, four loops, both doors` (the 41st)
-4. `fix: a follow-up on an open ticket says which ticket continues` (D1a)
-5. `fix: a follow-up that arrives mid-work reaches the next worker` (D1b)
-6. `fix: trigger and poll say where the work is queued` (D2)
-7. `fix: status shows ended outcomes` (D3)
-8. `fix: status shows the assessor's decisions` (D4)
-9. `fix: the work root is created owner-only` (scenario 29)
-10. `build: the whole-product runner and the release gate`
-11. `docs: the whole-product journey: the guide and this spec`
-12. one commit per further product fix, each with its decision entry when
+2. `test: the whole-product journey: area 1, the first run`
+3. `test: the whole-product journey: area 2, memory`
+4. `test: the whole-product journey: area 3, the task loop`
+5. `test: the whole-product journey: area 4, the trigger loop`
+6. `test: the whole-product journey: area 5, the watch loop`
+7. `test: the whole-product journey: area 6, the front door`
+8. `test: the whole-product journey: area 7, the security boundaries`
+9. `test: the whole-product journey: area 8, the operator loop`
+10. `test: the operator's day: one store, four loops, both doors` (the 41st)
+11. `fix: a follow-up on an open ticket says which ticket continues` (D1a)
+12. `fix: a follow-up that arrives mid-work reaches the next worker` (D1b)
+13. `fix: trigger and poll say where the work is queued` (D2)
+14. `fix: status shows ended outcomes` (D3)
+15. `fix: status shows the assessor's decisions` (D4)
+16. `fix: the work root is created owner-only` (scenario 29)
+17. `build: the whole-product runner and the release gate`
+18. `docs: the whole-product journey: the guide and this spec`
+19. one commit per further product fix, each with its decision entry when
     behaviour changes, ordered by the rank in §8.
 
 `[v3]` The first draft said "26 scenarios" for the area commit and then added
@@ -489,6 +496,11 @@ is a separate reviewable behaviour change (the first draft combined D3 and
 D4). `[v5]` The area count is 40 (the continuity journey is the 41st), and
 each dead-end commit turns exactly one scenario green — 6 for D1a, 41 for
 D1b.
+`[v6]` One commit per area, not one for all forty: a reviewer can reject one
+area while approving its neighbour, and the intermediate commits stay
+reviewable. Each product fix also gets a deterministic regression in the fast
+mock suite (`tests/e2e_user_journey.rs`), except D1b: its race cannot be made
+deterministic with the mock brain, so its guard is a kernel unit test.
 
 The PR body carries the suite, the fix log, the measured cost of a run, and
 the two reviewer verdicts. The real layers stay out of CI; the branch's CI is
@@ -563,11 +575,13 @@ does not.
     non-mock default brain; the harness sets the variable for scenario 31
     only.
 11. The scenarios written against the *fixed* behaviour fail on the current
-    code, and that is the point: 6 (D1a), 41 (D1b), 29 (the work root's
-    mode), 36 (D2), 39 (D3) and 40 (D4). The journey reports each as a
-    product bug, and the fix commit turns it green. They are not flaky
+    code, and that is the point: 6 and 9 (D1a), 41 (D1b), 36 (D2), 39 and 25
+    (D3), 40 (D4) and 29 (the work root's mode). The journey reports each as
+    a product bug, and the fix commit turns it green. They are not flaky
     tests. `[v5]` D1b has its own scenario (41), so no fix leaves a scenario
-    red for a fix it did not make.
+    red for a fix it did not make. `[v6]` The list is the eight scenarios
+    above: the D1a fix turns 6 and 9 green, and the D3 fix turns 39 and 25
+    green.
 12. The "no mock" rule covers this layer's scenarios. Scenario 31 runs the
     product's own acceptance gates, whose deterministic parts use the
     product's built-in scripted brain by design — that is what a gate is —
