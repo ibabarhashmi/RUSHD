@@ -237,11 +237,10 @@ pub fn run(conn: &Connection) -> R<Report> {
     });
 
     // I5 — a ticket exists only because an accept decision exists.
-    let orphan_tickets: i64 = conn.query_row(
+    let orphan_tickets = store::count(
+        conn,
         "SELECT COUNT(*) FROM ticket t WHERE NOT EXISTS (
            SELECT 1 FROM decision d WHERE d.trigger=t.origin AND d.outcome='accept')",
-        [],
-        |r| r.get(0),
     )?;
     checks.push(check(
         "I5",
@@ -344,21 +343,18 @@ pub fn run(conn: &Connection) -> R<Report> {
     ));
 
     // I8 — a reply belongs to a ticket, and it is sent once.
-    let bad_replies: i64 = conn.query_row(
+    let bad_replies = store::count(
+        conn,
         "SELECT COUNT(*) FROM reply WHERE state NOT IN ('queued','sent','failed')",
-        [],
-        |r| r.get(0),
     )?;
-    let orphan_replies: i64 = conn.query_row(
+    let orphan_replies = store::count(
+        conn,
         "SELECT COUNT(*) FROM reply r WHERE r.ticket<>'' AND NOT EXISTS (
            SELECT 1 FROM ticket t WHERE t.id=r.ticket)",
-        [],
-        |r| r.get(0),
     )?;
-    let unsent_stamp: i64 = conn.query_row(
+    let unsent_stamp = store::count(
+        conn,
         "SELECT COUNT(*) FROM reply WHERE state='sent' AND (sent_at IS NULL OR sent_at='')",
-        [],
-        |r| r.get(0),
     )?;
     checks.push(check(
         "I8",
@@ -372,11 +368,10 @@ pub fn run(conn: &Connection) -> R<Report> {
 
     // I9 — an ended ticket owns no live assignment, and an open ticket with
     // unread input owns one (a follow-up must reach a worker).
-    let leaking: i64 = conn.query_row(
+    let leaking = store::count(
+        conn,
         "SELECT COUNT(*) FROM assignment a JOIN ticket t ON t.id=a.ticket
          WHERE t.state='ended' AND a.state IN ('pending','running')",
-        [],
-        |r| r.get(0),
     )?;
     let orphan_open: Vec<String> = {
         let mut st = conn.prepare(
@@ -405,11 +400,10 @@ pub fn run(conn: &Connection) -> R<Report> {
     ));
 
     // I10 — a ready report means the worker ended its turn.
-    let early_ready: i64 = conn.query_row(
+    let early_ready = store::count(
+        conn,
         "SELECT COUNT(*) FROM report rp JOIN assignment a ON a.id=rp.assignment
          WHERE rp.kind='ready' AND a.state<>'ended'",
-        [],
-        |r| r.get(0),
     )?;
     checks.push(check(
         "I10",
