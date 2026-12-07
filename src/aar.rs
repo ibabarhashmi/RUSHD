@@ -101,13 +101,11 @@ fn handoff_ok(root: &Path) -> Option<bool> {
 /// counting them would just count `rushd aar` invocations.
 fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
     let mut lessons = Vec::new();
-    let retried: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM effect WHERE attempts>1 AND state='done'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let retried = store::count(
+        conn,
+        "SELECT COUNT(*) FROM effect WHERE attempts>1 AND state='done'",
+    )
+    .unwrap_or(0);
     if retried > 0 {
         lessons.push(Lesson::gauge(
             "effect-retry",
@@ -117,13 +115,11 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
             ),
         ));
     }
-    let stuck: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM problem WHERE code='stuck' AND cleared=0",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let stuck = store::count(
+        conn,
+        "SELECT COUNT(*) FROM problem WHERE code='stuck' AND cleared=0",
+    )
+    .unwrap_or(0);
     if stuck > 0 {
         lessons.push(Lesson::gauge(
             "stuck-limit",
@@ -134,13 +130,11 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
             ),
         ));
     }
-    let exhausted: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM report WHERE kind='failed' AND text LIKE '%turn budget%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let exhausted = store::count(
+        conn,
+        "SELECT COUNT(*) FROM report WHERE kind='failed' AND text LIKE '%turn budget%'",
+    )
+    .unwrap_or(0);
     if exhausted > 0 {
         lessons.push(Lesson::gauge(
             "turn-budget",

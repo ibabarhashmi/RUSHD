@@ -219,9 +219,7 @@ mod tests {
         // The offset moved: a second poll sees nothing new.
         let second = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
         assert!(second.is_empty(), "second poll: {:?}", second);
-        let triggers: i64 = conn
-            .query_row("SELECT COUNT(*) FROM trigger", [], |r| r.get(0))
-            .unwrap();
+        let triggers = crate::store::count(&conn, "SELECT COUNT(*) FROM trigger").unwrap();
         assert_eq!(triggers, 2);
     }
 
@@ -238,9 +236,7 @@ mod tests {
         assert_eq!(again.len(), 1);
         assert!(again[0].duplicate, "the same line must not start new work");
         assert_eq!(again[0].id, id, "the same line keeps its id");
-        let triggers: i64 = conn
-            .query_row("SELECT COUNT(*) FROM trigger", [], |r| r.get(0))
-            .unwrap();
+        let triggers = crate::store::count(&conn, "SELECT COUNT(*) FROM trigger").unwrap();
         assert_eq!(triggers, 1, "one line, one trigger");
     }
 
@@ -290,9 +286,7 @@ mod tests {
             .query_row("SELECT v FROM kv WHERE k=?1", [&key], |r| r.get(0))
             .unwrap();
         assert_eq!(offset, "9999", "the poll must not rewrite the offset");
-        let triggers: i64 = conn
-            .query_row("SELECT COUNT(*) FROM trigger", [], |r| r.get(0))
-            .unwrap();
+        let triggers = crate::store::count(&conn, "SELECT COUNT(*) FROM trigger").unwrap();
         assert_eq!(triggers, 0, "a wrong offset must not start work");
     }
 
@@ -311,9 +305,7 @@ mod tests {
         let err = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("offset"), "the error must name the key: {msg}");
-        let triggers: i64 = conn
-            .query_row("SELECT COUNT(*) FROM trigger", [], |r| r.get(0))
-            .unwrap();
+        let triggers = crate::store::count(&conn, "SELECT COUNT(*) FROM trigger").unwrap();
         assert_eq!(triggers, 0, "a broken offset must not start work");
     }
 
