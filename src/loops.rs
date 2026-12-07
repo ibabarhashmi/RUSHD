@@ -688,6 +688,11 @@ mod tests {
         conn
     }
 
+    /// The rows a query counts, in one line: an assertion reads as one line.
+    fn rows(conn: &Connection, sql: &str) -> i64 {
+        crate::store::count(conn, sql).unwrap()
+    }
+
     #[test]
     fn a_recovered_pass_clears_its_fault_row() {
         // A fault that is over must not hold the release gate red, and a
@@ -698,38 +703,24 @@ mod tests {
             Err(crate::Error::Msg("the disk is full".to_string())),
         )
         .unwrap();
-        let open: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
         assert_eq!(open, 1, "the failed pass leaves the fault open");
         record_pass(
             &mut conn,
             Err(crate::Error::Msg("the disk is full".to_string())),
         )
         .unwrap();
-        let total: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem", [], |r| r.get(0))
-            .unwrap();
+        let total = rows(&conn, "SELECT COUNT(*) FROM problem");
         assert_eq!(total, 1, "the same fault is one row");
         record_pass(&mut conn, Ok((0, 0))).unwrap();
-        let open: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
         assert_eq!(open, 0, "a pass that works clears the fault");
         record_pass(
             &mut conn,
             Err(crate::Error::Msg("the disk is full".to_string())),
         )
         .unwrap();
-        let open: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
         assert_eq!(open, 1, "the fault that comes back is open again");
     }
 
@@ -741,11 +732,7 @@ mod tests {
         let mut conn = mem();
         store::problem_once(&mut conn, "stuck", "ticket-a", "no sign of life").unwrap();
         watchdog_light(&mut conn).unwrap();
-        let open: i64 = conn
-            .query_row("SELECT COUNT(*) FROM problem WHERE cleared=0", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
         assert_eq!(open, 0, "the fault is over");
     }
 
