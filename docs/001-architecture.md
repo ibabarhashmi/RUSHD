@@ -84,7 +84,7 @@ itself — restart-safe at every step.*
 | `tools.rs` | worker tools: bash (opt-in), read, write, edit, glob, grep, http, note, recall, blob |
 | `sources.rs` | cli, http, file, cron sources |
 | `prompts.rs` | system prompts, memory block, inline & spill |
-| `server.rs` | HTTP: `/trigger`, `/status`, `/tickets`, `/memory`, `/health`; token auth |
+| `server.rs` | HTTP: `/` (the route map), `/trigger`, `/status`, `/tickets`, `/memory`, `/health`; token auth |
 | `egress.rs` | deny-internal egress rules for worker HTTP |
 | `doctor.rs` | invariants I0-I12 + strict mode |
 | `evals.rs` | the gate suite (scenarios + assertions) |
