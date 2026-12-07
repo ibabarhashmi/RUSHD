@@ -602,10 +602,28 @@ fn a_blocked_ticket_waits_for_the_person() {
         transcript(&home)
     );
 
-    // The operator answers on the same thread.
+    // The operator answers on the same thread.  The answer must be a thing
+    // the worker can do: a name the model cannot invent on its own, and a
+    // file it can write.  An answer the model cannot act on proves only that
+    // the model is stubborn.
     let answer = home.bounded_ok(
-        &["ask", "use answer.txt and finish with kind=ready"],
+        &[
+            "ask",
+            "write the word ANSWER into answer.txt and finish with kind=ready",
+        ],
         WORK_DEADLINE,
+    );
+    // The answer reached a worker: the file it names is on disk.  The file is
+    // the product's own effect, not the model's wording.
+    let worked = wait_until(std::time::Duration::from_secs(WORK_DEADLINE), || {
+        written(&home, "answer.txt").len() == 1
+    });
+    assert!(
+        worked,
+        "the answer must reach the worker ({}):\n{}\nmodel turns:\n{}",
+        classify(&home, "write"),
+        answer,
+        transcript(&home)
     );
     let moved = wait_until(std::time::Duration::from_secs(WORK_DEADLINE), || {
         let tickets = home.bounded_ok(&["tickets"], LOCAL_DEADLINE);
