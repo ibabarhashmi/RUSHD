@@ -36,7 +36,6 @@ pub struct Summary {
 }
 
 pub fn collect_at(conn: &Connection, root: &Path) -> R<Aar> {
-    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let memories: i64 = {
         let scopes: Vec<String> = {
             let mut st = conn.prepare("SELECT DISTINCT scope FROM memory")?;
@@ -51,11 +50,11 @@ pub fn collect_at(conn: &Connection, root: &Path) -> R<Aar> {
     };
     Ok(Aar {
         at: util::now(),
-        tickets_open: count("SELECT COUNT(*) FROM ticket WHERE state='open'"),
-        tickets_ended: count("SELECT COUNT(*) FROM ticket WHERE state='ended'"),
-        reports: count("SELECT COUNT(*) FROM report"),
-        evals: count("SELECT COUNT(*) FROM eval"),
-        triggers: count("SELECT COUNT(*) FROM trigger"),
+        tickets_open: store::count(conn, "SELECT COUNT(*) FROM ticket WHERE state='open'")?,
+        tickets_ended: store::count(conn, "SELECT COUNT(*) FROM ticket WHERE state='ended'")?,
+        reports: store::count(conn, "SELECT COUNT(*) FROM report")?,
+        evals: store::count(conn, "SELECT COUNT(*) FROM eval")?,
+        triggers: store::count(conn, "SELECT COUNT(*) FROM trigger")?,
         memories,
         failed_effects: effects::failed(conn)?,
         problems: store::problems(conn)?,
@@ -104,8 +103,7 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
     let retried = store::count(
         conn,
         "SELECT COUNT(*) FROM effect WHERE attempts>1 AND state='done'",
-    )
-    .unwrap_or(0);
+    )?;
     if retried > 0 {
         lessons.push(Lesson::gauge(
             "effect-retry",
@@ -118,8 +116,7 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
     let stuck = store::count(
         conn,
         "SELECT COUNT(*) FROM problem WHERE code='stuck' AND cleared=0",
-    )
-    .unwrap_or(0);
+    )?;
     if stuck > 0 {
         lessons.push(Lesson::gauge(
             "stuck-limit",
@@ -133,8 +130,7 @@ fn derive_lessons(conn: &Connection, root: &Path) -> R<Vec<Lesson>> {
     let exhausted = store::count(
         conn,
         "SELECT COUNT(*) FROM report WHERE kind='failed' AND text LIKE '%turn budget%'",
-    )
-    .unwrap_or(0);
+    )?;
     if exhausted > 0 {
         lessons.push(Lesson::gauge(
             "turn-budget",
@@ -703,6 +699,23 @@ mod tests {
             memory::len(&s.conn, scope).expect("len"),
             1,
             "one memory line, not one per run"
+        );
+    }
+
+    #[test]
+    fn the_aar_refuses_to_count_a_broken_store() {
+        // A count that cannot be read is an error: the aar must not report
+        // zeros for a store it could not count.
+        let s = Store::new();
+        s.conn.execute("DROP TABLE trigger", []).unwrap();
+        let err = match collect_at(&s.conn, &s.dir) {
+            Ok(_) => panic!("the aar must not report a store it cannot count"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("trigger"),
+            "the error must name what it could not count: {}",
+            err
         );
     }
 
