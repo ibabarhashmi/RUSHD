@@ -59,7 +59,8 @@ A worker owns one ticket, one directory and one bounded turn budget.
 2. The worker calls tools until it calls `finish`.
 3. `finish` takes `kind` (`ready`, `blocked`, `failed`, `dropped`, `waiting`,
    `progress`), `text`, and an optional `question` naming the exact action a
-   human must take.
+   human must take. A `finish` that names no kind is not a report: it is an
+   observation, and the worker answers again.
 4. The kernel records the report, ends the assignment, updates the ticket
    stage, writes the structural memory, and queues the reply.
 5. The worker never talks to a human and never claims a check it did not run.
@@ -89,6 +90,8 @@ tool list, it returns one step.
 
 - Exactly one JSON object per answer. The parser extracts the first balanced
   object, so prose around it is tolerated.
+- An answer that names no tool names no tool: the kernel does not read it as a
+  `finish`. The worker is told, and answers again.
 - `finish` ends the turn: `{"tool":"finish","args":{"kind":"ready","text":"..."}}`.
 - Adapters: `mock`, `cli:<command>`, and one row per provider: `openai`,
   `ollama`, `local`, `nvidia`, `gemini`, `anthropic`. A spec is `<provider>` or
