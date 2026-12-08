@@ -337,7 +337,7 @@ is not a build input. `make release-check` runs it by hand before a release.
 
 ### 9.3 The fix log
 
-The journey found eight defects. Each one is fixed in its own commit, with a
+The journey found nine defects. Each one is fixed in its own commit, with a
 decision entry, and each one has a deterministic regression in the fast mock
 suite (`tests/e2e_user_journey.rs`) — except D1b, whose race cannot be made
 deterministic with the mock brain, so its guard is a kernel unit test.
@@ -352,6 +352,7 @@ deterministic with the mock brain, so its guard is a kernel unit test.
 | The work root was created with the default mode | 29 | `rushd init` restricts it to the owner | D23 |
 | The watchdog cleared the fault it had just written | 37 | the fault stays until the ticket ends or a new worker shows a sign of life, and the watch runs first in a pass | D26 |
 | A malformed answer ended the work as "waiting" | 11 | an answer with no tool, and a report with no kind, are observations: the worker is told and answers again | D27 |
+| A rate-limited provider killed the turn on its first refusal | 16, 41 | a `429` or a `5xx` is asked again (three attempts, 2 s then 4 s), inside one 210 s budget | D29 |
 
 ### 9.4 The honest limits
 
@@ -360,7 +361,9 @@ deterministic with the mock brain, so its guard is a kernel unit test.
 - **The provider can rate-limit.** A `429 Too Many Requests` is not a product
   bug and not a test bug: the runner asks the provider once before the run, so
   a provider that cannot answer is named before 41 scenarios burn their
-  deadlines.
+  deadlines. A rate limit that lasts longer than the product's three attempts
+  still fails the turn, and the ticket asks a person — that is the honest
+  outcome, not a hang.
 - **The assessor is invisible in the store.** It writes a `decision` row and
   no message row, so the suite prints the worker steps it can prove and
   states the total calls as an estimate.
