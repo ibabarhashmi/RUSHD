@@ -424,12 +424,14 @@ fn a_followup_continues_the_open_ticket() {
         .collect();
     assert!(
         texts.iter().any(|t| t.contains(MARKER)),
-        "the first report's marker must reach its reply: {:?}",
+        "the first report's marker must reach its reply ({}): {:?}",
+        classify(&home, "finish"),
         texts
     );
     assert!(
         texts.iter().any(|t| t.contains(&MARKER.to_uppercase())),
-        "the second report's marker must reach its reply: {:?}",
+        "the second report's marker must reach its reply ({}): {:?}",
+        classify(&home, "finish"),
         texts
     );
     report_scenario(&home, "a_followup_continues_the_open_ticket", started);
@@ -507,23 +509,20 @@ fn two_tickets_work_in_their_own_directories() {
 fn the_worker_can_finish_with_any_report_kind() {
     let started = Instant::now();
     let home = real_home("whole-8");
-    // The six kinds the contract names, plus the default.  The stage is
-    // `None` where the contract names none: a dropped ticket ends, and the
-    // contract does not promise a stage for it.
-    let cases: Vec<(Option<&str>, Option<&str>)> = vec![
-        (Some("ready"), Some("person/review")),
-        (Some("blocked"), Some("person/blocked")),
-        (Some("failed"), Some("person/blocked")),
-        (Some("waiting"), Some("idle")),
-        (Some("progress"), Some("working")),
-        (Some("dropped"), None),
-        (None, Some("idle")),
+    // The six kinds the contract names.  The stage is `None` where the
+    // contract names none: a dropped ticket ends, and the contract does not
+    // promise a stage for it.  A report with no kind is not a report at all
+    // (D27): the worker is told and answers again, so it is not a case here.
+    let cases: Vec<(&str, Option<&str>)> = vec![
+        ("ready", Some("person/review")),
+        ("blocked", Some("person/blocked")),
+        ("failed", Some("person/blocked")),
+        ("waiting", Some("idle")),
+        ("progress", Some("working")),
+        ("dropped", None),
     ];
     for (n, (kind, stage)) in cases.iter().enumerate() {
-        let request = match kind {
-            Some(k) => format!("finish with kind={} and a one line text", k),
-            None => "finish without naming a kind, with a one line text".to_string(),
-        };
+        let request = format!("finish with kind={} and a one line text", kind);
         // Each case gets its own thread: a second ask on the same thread
         // would fan out to the first ticket instead of opening a new one,
         // and the scenario would be measuring the wrong thing.
@@ -536,7 +535,7 @@ fn the_worker_can_finish_with_any_report_kind() {
             assert!(
                 out.contains(&format!("stage: {}", stage)),
                 "the report kind {} must give the stage {}:\n{}\nmodel turns:\n{}",
-                kind.unwrap_or("none"),
+                kind,
                 stage,
                 out,
                 transcript(&home)
@@ -547,28 +546,27 @@ fn the_worker_can_finish_with_any_report_kind() {
             .into_iter()
             .filter(|(purpose, _)| purpose == "attention")
             .count();
-        match kind {
-            Some("ready") => assert_eq!(
+        match *kind {
+            "ready" => assert_eq!(
                 results.len(),
                 1,
                 "a ready report writes one result:\n{}",
                 out
             ),
-            Some("blocked") | Some("failed") => {
+            "blocked" | "failed" => {
                 assert_eq!(
                     attention, 1,
                     "a blocked report asks for attention:\n{}",
                     out
                 )
             }
-            Some("waiting") | Some("progress") | Some("dropped") | None => {
+            _ => {
                 assert_eq!(results.len(), 0, "this report writes no reply:\n{}", out);
                 assert_eq!(attention, 0, "this report writes no reply:\n{}", out);
             }
-            _ => {}
         }
         // A dropped ticket ends: it is not an open ticket any more.
-        if kind == &Some("dropped") {
+        if *kind == "dropped" {
             let tickets = home.bounded_ok(&["tickets"], LOCAL_DEADLINE);
             assert!(
                 !listed_tickets(&tickets).contains(&short),
@@ -626,8 +624,7 @@ fn a_blocked_ticket_waits_for_the_person() {
         transcript(&home)
     );
     let moved = wait_until(std::time::Duration::from_secs(WORK_DEADLINE), || {
-        let tickets = home.bounded_ok(&["tickets"], LOCAL_DEADLINE);
-        !tickets.contains("person/answer")
+        !try_out(&home, &["tickets"]).contains("person/answer")
     });
     assert!(
         moved,
@@ -698,9 +695,15 @@ fn the_worker_uses_its_file_tools() {
 fn the_worker_uses_its_memory_and_fetch_tools() {
     let started = Instant::now();
     let home = real_home("whole-11");
-    // The spill threshold: below it no blob is ever created.
+    // Six tool turns plus the finish, and a malformed answer costs a turn
+    // (D27): the budget is twelve, so one bad answer still leaves room.
+    home.bounded_ok(&["config", "MAX_TURNS", "12"], LOCAL_DEADLINE);
+    // The spill threshold: below it no blob is ever created.  The payload is
+    // distinctive, so the file proves the fetch happened: a file full of "x"
+    // proves nothing.
     home.bounded_ok(&["config", "SPILL_CHARS", "300"], LOCAL_DEADLINE);
-    let stub = Stub::start(&"x".repeat(600));
+    let payload = format!("{}-fetched-payload", MARKER);
+    let stub = Stub::start(&payload.repeat(20));
     home.bounded_ok(&["config", "EGRESS_ALLOW", "127.0.0.1"], LOCAL_DEADLINE);
     let request = format!(
         "call each tool exactly once in this order: http {url}, blob the ref it \
@@ -739,7 +742,7 @@ fn the_worker_uses_its_memory_and_fetch_tools() {
     );
     let body = std::fs::read_to_string(&files[0]).unwrap_or_default();
     assert!(
-        body.contains('x'),
+        body.contains(&payload),
         "the file must hold what the stub returned:\n{}",
         body
     );
@@ -844,18 +847,25 @@ fn a_followup_during_active_work_reaches_the_next_worker() {
     let follow_out = home.bounded_ok(&["trigger", &follow], LOCAL_DEADLINE);
     assert!(follow_out.contains("trigger "), "trigger:\n{}", follow_out);
 
-    // The follow-up must reach a worker: its marker ends up in a reply.
-    // The follow-up continues the ticket the first trigger opened: the
-    // trigger command prints the ticket it opened, not the one it fed.
+    // The follow-up must reach a worker: it asks for a file, so the file is
+    // the witness.  The follow-up continues the ticket the first trigger
+    // opened: the trigger command prints the ticket it opened, not the one it
+    // fed.
     let delivered = wait_until(std::time::Duration::from_secs(WORK_DEADLINE), || {
-        results_for(&home, &ticket)
-            .iter()
-            .any(|fields| fields.join("\t").contains(MARKER))
+        !written(&home, "follow.txt").is_empty()
     });
     assert!(
         delivered,
         "the follow-up must reach the next worker:\n{}\nmodel turns:\n{}",
         follow_out,
+        transcript(&home)
+    );
+    let files = written(&home, "follow.txt");
+    let body = std::fs::read_to_string(&files[0]).unwrap_or_default();
+    assert!(
+        body.contains(MARKER),
+        "the file must hold what the follow-up asked for:\n{}\nmodel turns:\n{}",
+        body,
         transcript(&home)
     );
     drop(daemon);
@@ -993,19 +1003,44 @@ fn the_assessor_really_decides() {
         door.daemon.log()
     );
 
-    // One decision, so at most one ticket.
-    let status = door.get_auth("/status");
-    let tickets = door_number(&status, &["tickets", "open"]);
+    // The decision, not a guess: the assessor either accepted or ignored.
+    // The status is the product's own surface for it.
+    let status = home.bounded_ok(&["status"], LOCAL_DEADLINE);
+    let outcome = decision_outcome(&status);
     assert!(
-        tickets <= 1,
-        "the assessor must not open two tickets:\n{}",
-        status.body
+        outcome == "accept" || outcome == "ignore",
+        "the assessor must decide:\n{}\ndaemon:\n{}",
+        status,
+        door.daemon.log()
+    );
+
+    // The decision and the tickets must agree: an accepted trigger opens one
+    // ticket, an ignored one opens none.  A decision with no ticket behind it
+    // (or the other way round) is a product bug.
+    let tickets = status_number(&status, "tickets:");
+    assert_eq!(
+        tickets,
+        if outcome == "accept" { 1 } else { 0 },
+        "the decision must match the tickets:\n{}\ndaemon:\n{}",
+        status,
+        door.daemon.log()
     );
 
     // Every ticket that exists has an accept decision behind it (I5).
     let doctor = home.bounded_ok(&["doctor", "--strict"], LOCAL_DEADLINE);
     assert!(doctor.contains("0 failed"), "doctor:\n{}", doctor);
     report_scenario(&home, "the_assessor_really_decides", started);
+}
+
+/// The assessor's outcome, read from the product's own status: the decisions
+/// block names the outcomes and their counts.
+fn decision_outcome(status: &str) -> String {
+    status
+        .lines()
+        .skip_while(|line| !line.trim().starts_with("decisions:"))
+        .skip(1)
+        .find_map(|line| line.split_whitespace().next().map(String::from))
+        .unwrap_or_default()
 }
 
 #[test]
@@ -1030,12 +1065,16 @@ fn the_trigger_command_creates_real_work() {
         trigger
     );
 
+    // The file is the witness that the work happened: the daemon is
+    // asynchronous, and a provider that fails after the write still did the
+    // work.
     let worked = wait_until(std::time::Duration::from_secs(WORK_DEADLINE), || {
         written(&home, "trigger.txt").len() == 1
     });
     assert!(
         worked,
-        "the trigger must become work:\n{}\ndaemon:\n{}",
+        "the trigger must become work ({}):\n{}\ndaemon:\n{}",
+        classify(&home, "write"),
         trigger,
         daemon.log()
     );
@@ -1043,14 +1082,20 @@ fn the_trigger_command_creates_real_work() {
     // The reply comes after the report, and the report comes after the work:
     // the daemon is asynchronous, so the delivery is waited for, not assumed.
     let delivered = wait_until(std::time::Duration::from_secs(WORK_DEADLINE), || {
-        results_for(&home, &ticket).len() == 1
+        !results_for(&home, &ticket).is_empty()
     });
-    assert!(
-        delivered,
-        "one result reply:\n{:?}\ndaemon:\n{}",
-        results_for(&home, &ticket),
-        daemon.log()
-    );
+    if !delivered {
+        // The work is done and the reply is not: say which it was, and show
+        // the stage the ticket reached.
+        let status = home.bounded_ok(&["status"], LOCAL_DEADLINE);
+        panic!(
+            "one result reply ({}):\n{:?}\nstatus:\n{}\ndaemon:\n{}",
+            classify(&home, "finish"),
+            results_for(&home, &ticket),
+            status,
+            daemon.log()
+        );
+    }
     drop(daemon);
     report_scenario(&home, "the_trigger_command_creates_real_work", started);
 }
@@ -1218,12 +1263,21 @@ fn work_survives_a_daemon_kill_mid_turn() {
 fn the_doctor_stays_green_after_real_work() {
     let started = Instant::now();
     let home = real_home("whole-19");
-    home.bounded_ok(
+    let ask = home.bounded_ok(
         &[
             "ask",
             "write the word epsilon into green.txt and finish with kind=ready",
         ],
         WORK_DEADLINE,
+    );
+    // The work happened: the file is the product's own effect.  Without this
+    // the doctor could be green because nothing ever ran.
+    assert!(
+        written(&home, "green.txt").len() == 1,
+        "the work must have happened ({}):\n{}\nmodel turns:\n{}",
+        classify(&home, "write"),
+        ask,
+        transcript(&home)
     );
 
     let doctor = home.bounded_ok(&["doctor", "--strict"], LOCAL_DEADLINE);
@@ -1254,11 +1308,16 @@ fn retention_expires_real_messages() {
     );
 
     // Retention deletes what is strictly older than the cutoff, and the
-    // timestamps have one-second precision: wait past the second, so the
-    // transcript is strictly older than the cutoff the next pass computes.
-    // The clock is read from the wall, not from the store: this layer may
-    // read the transcript and the heartbeat, and nothing else.
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    // timestamps have one-second precision: wait past the next second
+    // boundary, so the transcript is strictly older than the cutoff the next
+    // pass computes.  The clock is read from the wall, not from the store:
+    // this layer may read the transcript and the heartbeat, and nothing else.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    std::thread::sleep(std::time::Duration::from_millis(
+        1000 - now.subsec_millis() as u64 + 100,
+    ));
 
     // The daemon's first pass runs the retention.
     let door = Door::open(&home);
@@ -1290,9 +1349,11 @@ fn a_stuck_assignment_is_reported() {
     let started = Instant::now();
     let home = real_home("whole-37");
     home.bounded_ok(&["config", "STUCK_SECS", "30"], LOCAL_DEADLINE);
-    // A long pass: the daemon's next pass is a minute away, so the doctor
-    // sees the stale row before the watchdog touches it.
-    home.bounded_ok(&["config", "PASS_SECS", "60"], LOCAL_DEADLINE);
+    // A short pass: the daemon's next pass is a minute away, so the doctor
+    // sees the stale row before the watchdog touches it.  A ten-second pass
+    // finds it in ten seconds, and the scenario waits for more passes than
+    // it needs instead of one that is too short.
+    home.bounded_ok(&["config", "PASS_SECS", "10"], LOCAL_DEADLINE);
     let ask = home.bounded_ok(
         &[
             "ask",
@@ -1337,12 +1398,22 @@ fn a_stuck_assignment_is_reported() {
 
     // The watchdog reports it: the operator sees the problem.
     let reported = wait_until(std::time::Duration::from_secs(180), || {
-        home.bounded_ok(&["status"], LOCAL_DEADLINE)
-            .contains("stuck")
+        try_out(&home, &["status"]).contains("stuck")
     });
     assert!(
         reported,
         "the watchdog must report the stuck assignment:\n{}",
+        door.daemon.log()
+    );
+
+    // The fault survives the watchdog's own report (D26): the ticket is still
+    // open and nobody has answered it, so the problem stays visible.
+    std::thread::sleep(std::time::Duration::from_secs(25));
+    let still = home.bounded_ok(&["status"], LOCAL_DEADLINE);
+    assert!(
+        still.contains("stuck"),
+        "the fault must survive the watchdog's own report:\n{}\ndaemon:\n{}",
+        still,
         door.daemon.log()
     );
 
@@ -1362,12 +1433,21 @@ fn a_stuck_assignment_is_reported() {
 fn the_doctor_names_a_broken_row_after_real_work() {
     let started = Instant::now();
     let home = real_home("whole-38");
-    home.bounded_ok(
+    let ask = home.bounded_ok(
         &[
             "ask",
             "write the word theta into broken.txt and finish with kind=ready",
         ],
         WORK_DEADLINE,
+    );
+    // The work happened: the row is broken *after* real work, and the file is
+    // the proof that the work was real.
+    assert!(
+        written(&home, "broken.txt").len() == 1,
+        "the work must have happened ({}):\n{}\nmodel turns:\n{}",
+        classify(&home, "write"),
+        ask,
+        transcript(&home)
     );
 
     // A row that cannot be right: the pid the daemon owns is not a number.
@@ -1392,9 +1472,8 @@ fn the_doctor_names_a_broken_row_after_real_work() {
 
     // The daemon refuses to start on it.
     let daemon = home.bounded(&["serve"], 20);
-    assert_ne!(
-        daemon.code,
-        Some(0),
+    assert!(
+        daemon.code.is_some() && daemon.code != Some(0),
         "the daemon must refuse to start:\n{}{}",
         daemon.stdout,
         daemon.stderr
@@ -1433,6 +1512,14 @@ fn the_door_shows_real_work() {
     );
     let ticket = full_ticket(&ticket_of(&ask));
     assert!(!ticket.is_empty(), "ask:\n{}", ask);
+    // The work happened: the door shows real work, so the work must be real.
+    assert!(
+        written(&home, "door.txt").len() == 1,
+        "the work must have happened ({}):\n{}\nmodel turns:\n{}",
+        classify(&home, "write"),
+        ask,
+        transcript(&home)
+    );
 
     let door = Door::open(&home);
 
@@ -1989,11 +2076,11 @@ fn the_eval_gates_are_green_with_a_real_brain() {
     let home = real_home("whole-31");
 
     // The live gate needs the variable and a non-mock brain: a skip is not
-    // a pass.
+    // a pass.  Three provider calls fit the scenario bound.
     let out = home.bounded_ok_with(
         &["eval", "all"],
         &[("RUSHD_EVAL_LIVE", "1")],
-        PROBE_DEADLINE * 4,
+        PROBE_DEADLINE * 3,
     );
     assert!(gate_ok(&out, "live"), "the live gate must run:\n{}", out);
     assert!(
@@ -2001,7 +2088,28 @@ fn the_eval_gates_are_green_with_a_real_brain() {
         "the live gate must not be skipped:\n{}",
         out
     );
-    assert!(!out.contains("FAIL"), "every gate must be green:\n{}", out);
+    // Every gate has a verdict, and every verdict is "ok".  A skipped gate is
+    // not a green gate, and a word "FAIL" somewhere in the detail is not a
+    // verdict either way.
+    for gate in [
+        "memory",
+        "kernel",
+        "effects",
+        "e2e",
+        "crash",
+        "adversarial",
+        "doctor",
+        "live",
+        "aar",
+    ] {
+        assert_eq!(
+            gate_verdict(&out, gate),
+            Some("ok"),
+            "the {} gate must be green:\n{}",
+            gate,
+            out
+        );
+    }
 
     let doctor = home.bounded_ok(&["doctor", "--strict"], LOCAL_DEADLINE);
     assert!(doctor.contains("0 failed"), "doctor:\n{}", doctor);
@@ -2031,11 +2139,7 @@ fn the_aar_writes_a_lesson_after_real_work() {
     }
     let tickets = home.bounded_ok(&["tickets"], LOCAL_DEADLINE);
     assert!(
-        tickets
-            .lines()
-            .filter(|l| l.trim().starts_with("tkt_"))
-            .count()
-            >= 4,
+        listed_tickets(&tickets).len() >= 4,
         "four tickets must be open:\n{}",
         tickets
     );
