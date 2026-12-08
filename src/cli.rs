@@ -288,7 +288,8 @@ fn cmd_brain(args: &[String]) -> R<i32> {
         let spec = config::brain_spec(&conn);
         let b = crate::brain::from_spec(&spec)?;
         let step = b.step(
-            "Answer with one JSON object: {\"thought\":\"...\",\"tool\":\"finish\",\"args\":{\"text\":\"...\"}}",
+            "Answer with one JSON object: \
+{\"thought\":\"...\",\"tool\":\"finish\",\"args\":{\"kind\":\"ready\",\"text\":\"...\"}}",
             &[crate::brain::Msg::user("Reply with the single word ok.")],
             &[],
         )?;

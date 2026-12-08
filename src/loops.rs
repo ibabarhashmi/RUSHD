@@ -15,6 +15,14 @@ use std::time::Duration;
 
 // ---------------------------------------------------------------- worker
 
+/// What the worker is told when its answer names no tool.
+const NO_TOOL: &str = "your answer named no tool. Answer with one JSON object: \
+{\"thought\":\"one short sentence\",\"tool\":\"<tool name>\",\"args\":{...}}";
+
+/// What the worker is told when its report names no kind.
+const NO_KIND: &str = "your report named no kind. Use one of: ready, blocked, failed, \
+dropped, waiting, progress.";
+
 /// One assignment: a fresh context, the ticket's directory, a bounded tool
 /// loop, and exactly one report at the end.
 pub fn run_worker(
@@ -79,31 +87,42 @@ pub fn run_worker(
             }
         };
         kernel::heartbeat(conn, assignment)?;
+        let observation: String;
         let call = json!({"tool": step.tool, "args": step.args, "thought": step.thought});
         conn.execute(
             "INSERT INTO message(session,role,content,at) VALUES(?1,'assistant',?2,?3)",
             rusqlite::params![session, call.to_string(), util::now()],
         )?;
         if step.tool == "finish" {
-            let (kind, text, question) = tools::finish_args(&step.args);
-            kernel::report(
-                conn,
-                ticket,
-                assignment,
-                kind,
-                &text,
-                question.as_deref(),
-                &input_ids,
-            )?;
-            finished = true;
-            break;
-        }
-        // The ticket may have been stopped while the model was thinking.
-        if kernel::ticket(conn, ticket)?.state != "open" {
-            cancelled = true;
-            break;
-        }
-        let observation = {
+            match tools::finish_args(&step.args) {
+                Some((kind, text, question)) => {
+                    kernel::report(
+                        conn,
+                        ticket,
+                        assignment,
+                        kind,
+                        &text,
+                        question.as_deref(),
+                        &input_ids,
+                    )?;
+                    finished = true;
+                    break;
+                }
+                // A report with no kind is not a report: the work is not over,
+                // and the worker still has turns to answer again.
+                None => {
+                    observation = NO_KIND.to_string();
+                }
+            }
+        } else if step.tool.is_empty() {
+            // The answer named no tool: it is malformed, not a finish.
+            observation = NO_TOOL.to_string();
+        } else {
+            // The ticket may have been stopped while the model was thinking.
+            if kernel::ticket(conn, ticket)?.state != "open" {
+                cancelled = true;
+                break;
+            }
             let ctx = Ctx {
                 conn: &*conn,
                 ticket: ticket.to_string(),
@@ -111,12 +130,11 @@ pub fn run_worker(
                 scope: scope.clone(),
                 settings: settings.clone(),
             };
-            tools::run(&ctx, &step.tool, &step.args)
-        };
-        let observation = match observation {
-            Ok(out) => out,
-            Err(e) => format!("error: {}", e),
-        };
+            observation = match tools::run(&ctx, &step.tool, &step.args) {
+                Ok(out) => out,
+                Err(e) => format!("error: {}", e),
+            };
+        }
         let spilled = prompts::inline_or_spill(conn, &settings, &observation)?;
         conn.execute(
             "INSERT INTO message(session,role,content,at) VALUES(?1,'tool',?2,?3)",
@@ -781,6 +799,69 @@ mod tests {
             rusqlite::params![crate::util::iso(crate::util::unix_now() - 2_000)],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_malformed_report_is_an_observation_and_the_worker_continues() {
+        // The model answered a report with no kind.  The kernel must not
+        // read that as "waiting": the work is not over, and the worker has
+        // turns left to answer again.
+        let _lock = crate::evals::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("RUSHD_MOCK_STEPS").ok();
+        std::env::set_var(
+            "RUSHD_MOCK_STEPS",
+            r#"[{"tool":"finish","args":{"text":"no kind here"}},{"tool":"finish","args":{"kind":"ready","text":"did it"}}]"#,
+        );
+        let dir = std::env::temp_dir().join(format!("rushd-bad-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = mem();
+        conn.execute(
+            "INSERT INTO ticket(id,title,state,stage,mandate,origin,thread,scope,dir,created_at)
+             VALUES('tkt_bad','the work','open','working','do it','trg_1','cli:main',
+                    'project:e2e',?1,'2026-01-01T00:00:00Z')",
+            rusqlite::params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assignment(id,ticket,state,pid,started_at)
+             VALUES('asg_bad','tkt_bad','pending',NULL,NULL)",
+            [],
+        )
+        .unwrap();
+        let result = run_worker(&mut conn, "tkt_bad", "asg_bad", "mock");
+        match &prev {
+            Some(v) => std::env::set_var("RUSHD_MOCK_STEPS", v),
+            None => std::env::remove_var("RUSHD_MOCK_STEPS"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+
+        let kinds: Vec<String> = conn
+            .prepare("SELECT kind FROM report WHERE ticket='tkt_bad'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["ready".to_string()],
+            "the malformed answer must not become a report; the worker answers again"
+        );
+        let said: String = conn
+            .query_row(
+                "SELECT COALESCE(GROUP_CONCAT(content,' '),'') FROM message WHERE role='tool'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            said.contains("kind"),
+            "the worker must be told what was wrong: {}",
+            said
+        );
     }
 
     #[test]
