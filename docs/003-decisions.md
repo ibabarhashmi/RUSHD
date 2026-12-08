@@ -759,3 +759,21 @@ the watchdog happened to end. The watch also ran after the effects, and an
 effect that asks the provider (a compression) could hold the pass for the
 provider's whole deadline: the operator heard about a quiet worker minutes
 late, or not at all. The watch is cheap, so it goes first.
+
+## D27 — A malformed answer is an observation, not a silent finish
+
+**Decision.** An answer that names no tool, and a report that names no kind,
+are observations: the worker is told what was wrong and gets another turn. The
+policy half of the prompt names the kind in its `finish` example.
+
+**Why.** The whole-product run found a worker that answered `finish` with no
+kind. The kernel read the missing kind as "waiting" and ended the work: the
+ticket went idle, the operator saw a quiet ticket, and work that was never
+done looked like work that was handed back. Two things made it easy to get
+wrong. The parser turned any answer that named no tool into a `finish`, so a
+malformed answer could not be told apart from a real report; and the prompt's
+`finish` example showed no kind, so a model that copied the example produced
+exactly the answer the kernel could not read. A missing kind now says what is
+missing and the worker still has turns to answer again. A worker that never
+answers ends as a visible failure ("turn budget exhausted"), never as a silent
+"waiting".
