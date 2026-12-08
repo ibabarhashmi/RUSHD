@@ -542,14 +542,12 @@ fn kill_group(pgid: i32) {
 
 /// The one place a worker's `finish` becomes a report.
 ///
-/// A kind the contract does not name is not an error here: the worker may
-/// have made it up, and a worker that cannot name its outcome is waiting.
-pub fn finish_args(args: &Value) -> (crate::kernel::ReportKind, String, Option<String>) {
-    let kind = args
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .and_then(crate::kernel::ReportKind::parse)
-        .unwrap_or(crate::kernel::ReportKind::Waiting);
+/// A report without a kind is not a report: `None` says so, and the caller
+/// tells the worker what was wrong.  A kind the contract does not name is
+/// treated the same way — a worker that cannot name its outcome has not
+/// finished, and the work must not end as "waiting" by accident.
+pub fn finish_args(args: &Value) -> Option<(crate::kernel::ReportKind, String, Option<String>)> {
+    let kind = crate::kernel::ReportKind::parse(args.get("kind").and_then(|v| v.as_str())?)?;
     let text = args
         .get("text")
         .and_then(|v| v.as_str())
@@ -560,13 +558,22 @@ pub fn finish_args(args: &Value) -> (crate::kernel::ReportKind, String, Option<S
         .and_then(|v| v.as_str())
         .filter(|q| !q.trim().is_empty())
         .map(|q| q.to_string());
-    (kind, text, question)
+    Some((kind, text, question))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_report_without_a_kind_is_not_a_report() {
+        // A kind the contract does not name is not a report: the worker gets
+        // another turn instead of the work ending as "waiting".
+        assert!(finish_args(&json!({"text":"done"})).is_none());
+        assert!(finish_args(&json!({"kind":"finished","text":"done"})).is_none());
+        assert!(finish_args(&json!({"kind":"ready","text":"done"})).is_some());
+    }
 
     #[test]
     fn paths_cannot_escape() {
