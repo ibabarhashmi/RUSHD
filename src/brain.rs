@@ -597,6 +597,30 @@ pub struct HttpBrain {
     key_env: String,
     /// The request knobs this provider's model takes.
     knobs: config::Knobs,
+    /// The wait before a retried call.  The test shrinks it to nothing.
+    backoff: std::time::Duration,
+}
+
+/// How many times one provider call is tried before the turn fails.
+const PROVIDER_ATTEMPTS: usize = 3;
+
+/// The wait before the second attempt.  It doubles after every failure.
+const PROVIDER_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The whole call — every attempt together — stays inside this budget, so a
+/// retried call never outlives the deadline the caller gave it.
+const PROVIDER_BUDGET: std::time::Duration = std::time::Duration::from_secs(210);
+
+/// The longest one attempt may take.
+const PROVIDER_ATTEMPT_TIMEOUT: u64 = 180;
+
+/// Why one provider call failed, and whether another attempt can help.
+struct ProviderFailure {
+    text: String,
+    /// True when the provider answered and asked us to come back: a rate
+    /// limit (429) or a server error (5xx).  A refusal and an unanswered
+    /// call are final — asking again cannot change either.
+    retriable: bool,
 }
 
 impl HttpBrain {
@@ -617,6 +641,7 @@ impl HttpBrain {
             dialect,
             key_env: key_env.into(),
             knobs: config::Knobs::NONE,
+            backoff: PROVIDER_BACKOFF,
         }
     }
 
@@ -648,24 +673,81 @@ impl HttpBrain {
             dialect: provider.dialect,
             key_env: provider.key_env.into(),
             knobs: provider.knobs,
+            backoff: PROVIDER_BACKOFF,
         }
     }
 
+    /// One provider call, with the retries a rate limit needs.
+    ///
+    /// Only an answer that asks for another attempt is retried: a provider
+    /// that answered 429 or 5xx is reachable and said "come back". A call
+    /// that never got an answer, or a refusal (401, 404), is final — asking
+    /// again cannot help, and the turn's budget is spent.
     fn post(&self, url: &str, body: &Value, headers: &[(&str, String)]) -> crate::Res<Value> {
+        let started = std::time::Instant::now();
+        let mut attempt = 1;
+        loop {
+            let remaining = PROVIDER_BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(crate::Error::Msg(format!(
+                    "brain http: the provider budget ran out after {} attempt(s)",
+                    attempt - 1
+                )));
+            }
+            match self.post_once(url, body, headers, remaining) {
+                Ok(value) => return Ok(value),
+                Err(failure) => {
+                    let wait = self.backoff * 2u32.pow((attempt - 1) as u32);
+                    let spent = started.elapsed();
+                    let text = if attempt > 1 {
+                        format!("{} (after {} attempts)", failure.text, attempt)
+                    } else {
+                        failure.text
+                    };
+                    if attempt >= PROVIDER_ATTEMPTS || !failure.retriable {
+                        return Err(crate::Error::Msg(text));
+                    }
+                    if spent + wait >= PROVIDER_BUDGET {
+                        // There is no time left for another attempt: the
+                        // caller's deadline wins over the provider's answer.
+                        return Err(crate::Error::Msg(text));
+                    }
+                    std::thread::sleep(wait);
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    fn post_once(
+        &self,
+        url: &str,
+        body: &Value,
+        headers: &[(&str, String)],
+        remaining: std::time::Duration,
+    ) -> Result<Value, ProviderFailure> {
         // The secret never goes into argv: `ps` shows every argument.  It
         // goes into a 0600 config file that curl reads and that nobody else
         // can read.  The guard removes the directory on every exit path, so
         // a failed request cannot leave the key behind in the temp dir.
         let dir = brain_tmp_dir();
         let _scratch = ScratchDir(dir.clone());
-        std::fs::create_dir_all(&dir)?;
+        // A local disk problem is not the provider's: it will not get better
+        // by asking again.
+        std::fs::create_dir_all(&dir).map_err(|e| ProviderFailure {
+            text: format!("brain http: cannot write the scratch dir: {}", e),
+            retriable: false,
+        })?;
         crate::store::restrict(&dir);
         let cfg_path = dir.join("curl.conf");
         let mut cfg = String::new();
         for (k, v) in headers {
             cfg.push_str(&format!("header = \"{}: {}\"\n", k, v.replace('"', "\\\"")));
         }
-        std::fs::write(&cfg_path, &cfg)?;
+        std::fs::write(&cfg_path, &cfg).map_err(|e| ProviderFailure {
+            text: format!("brain http: cannot write the curl config: {}", e),
+            retriable: false,
+        })?;
         crate::store::restrict(&cfg_path);
 
         let mut cmd = Command::new("curl");
@@ -685,7 +767,9 @@ impl HttpBrain {
             "content-type: application/json",
         ]);
         cmd.arg("-K").arg(&cfg_path);
-        cmd.arg("--max-time").arg("180");
+        // One attempt may not outlive the budget the whole call has left.
+        let max_time = remaining.as_secs().clamp(1, PROVIDER_ATTEMPT_TIMEOUT);
+        cmd.arg("--max-time").arg(max_time.to_string());
         cmd.arg("--data-binary").arg("@-");
         // The status travels with the body: a provider error must not look
         // like a finished turn.
@@ -694,44 +778,74 @@ impl HttpBrain {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| {
-            crate::Error::Msg(format!("curl not available for the HTTP brain: {}", e))
+        let mut child = cmd.spawn().map_err(|e| ProviderFailure {
+            text: format!("curl not available for the HTTP brain: {}", e),
+            retriable: false,
         })?;
         child
             .stdin
             .as_mut()
-            .ok_or_else(|| crate::Error::Msg("no stdin".into()))?
-            .write_all(body.to_string().as_bytes())?;
-        let out = child.wait_with_output()?;
+            .ok_or_else(|| ProviderFailure {
+                text: "no stdin".into(),
+                retriable: false,
+            })?
+            .write_all(body.to_string().as_bytes())
+            .map_err(|e| ProviderFailure {
+                text: format!("brain http failed: {}", e),
+                retriable: true,
+            })?;
+        let out = child.wait_with_output().map_err(|e| ProviderFailure {
+            text: format!("brain http failed: {}", e),
+            retriable: true,
+        })?;
         if !out.status.success() {
-            return crate::die(format!(
-                "brain http failed: {}",
-                util::clip(String::from_utf8_lossy(&out.stderr).trim(), 400)
-            ));
+            // The provider never answered.  A timeout is final — the model
+            // may be slow, and a second attempt would double the wait. Any
+            // other transport failure is a call that went nowhere: try
+            // again, because nothing was served.
+            let timeout = out.status.code() == Some(28);
+            return Err(ProviderFailure {
+                text: format!(
+                    "brain http failed: {}",
+                    util::clip(String::from_utf8_lossy(&out.stderr).trim(), 400)
+                ),
+                retriable: !timeout,
+            });
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let (body, code) = match text.rsplit_once(HTTP_MARKER) {
             Some((body, code)) => (body.trim_end().to_string(), code.trim().to_string()),
-            None => return crate::die("brain http: the provider sent no status"),
+            // The connection dropped before the status arrived: the request
+            // never came back whole, so it is worth one more try.
+            None => {
+                return Err(ProviderFailure {
+                    text: "brain http: the provider sent no status".into(),
+                    retriable: true,
+                })
+            }
         };
-        let status: u32 = code
-            .parse()
-            .map_err(|_| crate::Error::Msg(format!("brain http: unreadable status: {}", code)))?;
+        let status: u32 = code.parse().map_err(|_| ProviderFailure {
+            text: format!("brain http: unreadable status: {}", code),
+            retriable: false,
+        })?;
         if !(200..300).contains(&status) {
             // A provider that answers with an error is a failed turn, not a
             // finished one: the body would otherwise parse as an empty step.
-            return crate::die(format!(
-                "brain http: the provider answered {}: {}",
-                status,
-                util::clip(&body, 300)
-            ));
+            // A rate limit and a server error ask for another attempt; a
+            // refusal does not.
+            let retriable = status == 429 || (500..600).contains(&status);
+            return Err(ProviderFailure {
+                text: format!(
+                    "brain http: the provider answered {}: {}",
+                    status,
+                    util::clip(&body, 300)
+                ),
+                retriable,
+            });
         }
-        serde_json::from_str(&body).map_err(|e| {
-            crate::Error::Msg(format!(
-                "brain http: bad JSON: {} — {}",
-                e,
-                util::clip(&body, 300)
-            ))
+        serde_json::from_str(&body).map_err(|e| ProviderFailure {
+            text: format!("brain http: bad JSON: {} — {}", e, util::clip(&body, 300)),
+            retriable: false,
         })
     }
 }
@@ -1362,6 +1476,110 @@ mod tests {
             (head, body)
         });
         (addr, handle)
+    }
+
+    /// Serve several requests in a row, one status each.
+    ///
+    /// The count of requests that arrived is the evidence: a provider that
+    /// was asked once was not asked again.
+    fn fake_provider_sequence(
+        statuses: &[u16],
+        answer: &str,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<usize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let answer = answer.to_string();
+        let statuses = statuses.to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut served = 0usize;
+            for status in statuses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; length];
+                if length > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                } else {
+                    let mut rest = Vec::new();
+                    reader.read_to_end(&mut rest).unwrap();
+                    body = rest;
+                }
+                let resp = format!(
+                    "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    status,
+                    answer.len(),
+                    answer
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                served += 1;
+            }
+            served
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn a_rate_limited_provider_is_asked_again() {
+        // A provider that answers 429 is reachable and asked us to come
+        // back: the turn must not die on the first refusal.
+        let (addr, server) = fake_provider_sequence(&[429, 200], OPENAI_ANSWER);
+        let p = config::provider("ollama").unwrap();
+        let mut brain = HttpBrain::new(
+            p.kind,
+            p.default_model,
+            format!("http://{}/v1", addr),
+            p.dialect,
+            p.key_env,
+        );
+        brain.backoff = std::time::Duration::from_millis(1);
+        let step = brain.step("SYSTEM", &[Msg::user("hi")], &[]).unwrap();
+        assert_eq!(step.tool, "finish");
+        assert_eq!(
+            server.join().unwrap(),
+            2,
+            "the provider must be asked again after a 429"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_refuses_is_not_asked_again() {
+        // A refusal (401) is an answer: asking again cannot change it, and
+        // the turn's budget is spent.
+        let (addr, server) = fake_provider_sequence(&[401], OPENAI_ANSWER);
+        let p = config::provider("ollama").unwrap();
+        let mut brain = HttpBrain::new(
+            p.kind,
+            p.default_model,
+            format!("http://{}/v1", addr),
+            p.dialect,
+            p.key_env,
+        );
+        brain.backoff = std::time::Duration::from_millis(1);
+        let err = brain.step("SYSTEM", &[Msg::user("hi")], &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("401"),
+            "the error must name the status: {}",
+            err
+        );
+        assert_eq!(server.join().unwrap(), 1, "a refusal must not be retried");
     }
 
     const OPENAI_ANSWER: &str = r#"{"choices":[{"message":{"content":"{\"tool\":\"finish\",\"args\":{\"text\":\"ok\"}}"}}]}"#;

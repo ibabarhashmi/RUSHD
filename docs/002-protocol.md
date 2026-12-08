@@ -122,6 +122,12 @@ tool list, it returns one step.
 - A provider that answers with an error status fails the turn. The status and
   the provider's own reason travel in the error, so a retired model is not
   mistaken for a finished turn.
+- A provider that says "come back" is asked again: a `429` (rate limit) and a
+  `5xx` (the provider's own error) are retried up to three times, waiting 2 s
+  and then 4 s. A refusal (`401`, `404`), a malformed answer and a timeout are
+  final — asking again cannot change them. The whole call, retries included,
+  stays inside one budget (210 s), so a retried call never outlives the
+  deadline its caller gave it.
 - A provider that answers with no text fails the turn too: an empty answer is
   not a finished turn. The Anthropic reply carries thinking blocks before the
   text block, so the text is found by its `type`, not by its position.
