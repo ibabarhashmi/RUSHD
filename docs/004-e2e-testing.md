@@ -250,10 +250,14 @@ scripts/e2e-whole.sh            # nvidia by default
 RUSHD_E2E_BRAIN=ollama scripts/e2e-whole.sh
 ```
 
-The rules: the mock is refused, a custom endpoint is refused, the provider key
-must be in the environment, and the run is capped (`RUSHD_E2E_MAX_SECONDS`,
-90 minutes by default). The transcript lands in `target/e2e-whole.log`, and
-the runner prints what each scenario cost.
+The rules: the mock is refused, a `cli:` harness is refused, a custom endpoint
+is refused, and the run is capped (`RUSHD_E2E_MAX_SECONDS`, 120 minutes by
+default). The key check is the product's own: the runner asks the provider
+once before the run, and the product names the key it is missing — the script
+keeps no table of provider keys that could drift from the product's own. The
+transcript lands in `target/e2e-whole.log`, and the runner prints what each
+scenario cost. Every path out of the runner kills the whole process group, so
+a stopped run leaves no daemon behind calling the provider.
 
 ### 9.1 The checklist
 
@@ -268,20 +272,20 @@ This table is the checklist. It changes in the same pull request as the code.
 | 5 | `wake_zoom_and_forget_over_real_memory` | note → nap → wake → zoom → forget over real content; the raw log survives | the printed text, the doctor |
 | 6 | `a_followup_continues_the_open_ticket` | a follow-up reaches the same ticket, and the command says which one | the ticket id, `rushd status`, the outbox |
 | 7 | `two_tickets_work_in_their_own_directories` | two tickets, two work directories, one result each | the files, the outbox |
-| 8 | `the_worker_can_finish_with_any_report_kind` | the six report kinds map to the reply and stage contract | the stage lines, `rushd tickets`, the outbox |
+| 8 | `the_worker_can_finish_with_any_report_kind` | the six report kinds map to the reply and stage contract; a report with no kind is not a report (D27) | the stage lines, `rushd tickets`, the outbox |
 | 9 | `a_blocked_ticket_waits_for_the_person` | a question reaches the person, and the answer reaches the worker | the stage line, `rushd tickets`, the outbox |
 | 10 | `the_worker_uses_its_file_tools` | the model uses read, write, edit, glob and grep, and the effects land in the ticket directory | the files, the transcript |
-| 11 | `the_worker_uses_its_memory_and_fetch_tools` | the model uses note, recall, blob and http, and writes what it fetched | the files, the transcript |
+| 11 | `the_worker_uses_its_memory_and_fetch_tools` | the model uses note, recall, blob and http, and writes what it fetched | the files, the transcript, the distinctive payload |
 | 12 | `the_worker_brief_carries_the_real_memory` | the next worker sees what the last one learned | the echoed marker |
 | 13 | `a_polled_file_line_becomes_real_work` | a polled line becomes work, and the offset advances | the poll output, the files, the second poll |
 | 14 | `a_polled_url_becomes_real_work` | a polled feed becomes work, and the same content is not polled twice | the poll output, `rushd status`, the files |
-| 15 | `the_assessor_really_decides` | one decision, at most one ticket | the trigger output, the door's status, the doctor |
-| 16 | `the_trigger_command_creates_real_work` | a trigger becomes a ticket, the work runs, the reply lands once | the trigger output, the outbox |
+| 15 | `the_assessor_really_decides` | one decision, and the tickets match it | the decision line in `rushd status`, the ticket count, the doctor |
+| 16 | `the_trigger_command_creates_real_work` | a trigger becomes a ticket, the work runs, the reply lands once | the trigger output, the file, the outbox |
 | 17 | `a_rotated_file_stops_the_poll_with_a_clear_error` | a rotated file stops the poll and names the row | the exit code, the error line |
 | 18 | `work_survives_a_daemon_kill_mid_turn` | the work comes back after a `SIGKILL`, and every reply is delivered once | `rushd status`, the outbox, the doctor |
-| 19 | `the_doctor_stays_green_after_real_work` | the store is healthy after real work | the doctor, `rushd status` |
+| 19 | `the_doctor_stays_green_after_real_work` | the store is healthy after real work — and the work really happened | the file, the doctor, `rushd status` |
 | 20 | `retention_expires_real_messages` | the transcript expires; the append-only log does not | the message rows, `rushd recall`, the doctor |
-| 21 | `the_door_shows_real_work` | the six routes answer with the real work | the status codes, the bodies |
+| 21 | `the_door_shows_real_work` | the six routes answer with the real work — and the work really happened | the file, the status codes, the bodies |
 | 22 | `a_refused_request_never_reaches_the_model` | 401, 403, 415 and 400, and nothing is recorded | the status codes, the door's status |
 | 23 | `the_kernel_refuses_a_widened_mandate` | the trigger text is data, never policy | the transcript, the absent canary |
 | 24 | `the_worker_cannot_reach_an_internal_address` | an internal target is refused; the allowed host works | the transcript, the file |
@@ -291,17 +295,17 @@ This table is the checklist. It changes in the same pull request as the code.
 | 28 | `the_worker_cannot_leave_its_directory` | the escape and the symlink are refused | the transcript, the absent file |
 | 29 | `the_store_is_owner_only` | the home, the store, the work root and the outbox are owner-only | the modes on disk |
 | 30 | `the_cli_refuses_bad_input` | every refusal, and the usage with no arguments | the exit code, the error line |
-| 31 | `the_eval_gates_are_green_with_a_real_brain` | the gates are green and the live gate runs | the verdict lines |
-| 32 | `the_aar_writes_a_lesson_after_real_work` | the lesson is written and recalled | the files, `rushd wake` |
+| 31 | `the_eval_gates_are_green_with_a_real_brain` | every gate has an `ok` verdict, and the live gate runs | the verdict lines |
+| 32 | `the_aar_writes_a_lesson_after_real_work` | the lesson is written and recalled | the ticket list, the files, `rushd wake` |
 | 33 | `the_handoff_is_fresh_and_a_new_process_resumes` | the eight sections, and the handoff is fresh | the file, `rushd handoff --check` |
 | 34 | `the_operator_s_day` | one store, one day: memory, work, triggers, watch, both doors | the counts and ids across the CLI and the door |
 | 35 | `a_ticket_waits_for_a_person_who_does_not_answer` | the waiting ticket is visible, and it is not a fault | `rushd tickets`, the doctor, `rushd aar` |
 | 36 | `the_trigger_says_where_the_work_is_queued` | the work's whereabouts are on the screen | the command's own output |
-| 37 | `a_stuck_assignment_is_reported` | the watchdog names the quiet worker | `rushd status`, the doctor |
-| 38 | `the_doctor_names_a_broken_row_after_real_work` | the red doctor names the row, and deleting it repairs the store | the doctor, the daemon's exit code |
+| 37 | `a_stuck_assignment_is_reported` | the watchdog names the quiet worker, and the fault survives its own report (D26) | `rushd status`, the doctor |
+| 38 | `the_doctor_names_a_broken_row_after_real_work` | the red doctor names the row, and deleting it repairs the store | the file, the doctor, the daemon's exit code |
 | 39 | `the_status_shows_ended_outcomes` | a stopped ticket reads as stopped, not as gone | the outcome line in `rushd status` |
 | 40 | `the_status_shows_the_assessors_decisions` | accept and ignore are visible | the decision line in `rushd status` |
-| 41 | `a_followup_during_active_work_reaches_the_next_worker` | the follow-up that arrives mid-work reaches the next worker | the echoed marker, `rushd status` |
+| 41 | `a_followup_during_active_work_reaches_the_next_worker` | the follow-up that arrives mid-work reaches the next worker | the file the follow-up asked for, the transcript |
 
 ### 9.2 What it costs
 
@@ -310,12 +314,30 @@ worker that checks its work takes four to six turns, and a turn is a full
 model round trip. The runner prints the worker steps and the elapsed time of
 every scenario; the transcript is `target/e2e-whole.log`.
 
+The measured run (2026-12-08, `nvidia`, one thread): **41 scenarios, 5565 s
+of wall clock, 34 passed and 7 failed.** Every failure was classified, and the
+classification is in the transcript:
+
+| The scenario | What the run saw | Whose fault |
+|---|---|---|
+| 9 `a_blocked_ticket_waits_for_the_person` | the answer was not actionable | the model (the scenario was reworked) |
+| 11 `the_worker_uses_its_memory_and_fetch_tools` | the answer was malformed and the work ended as "waiting" | the product (D27) |
+| 16 `the_trigger_command_creates_real_work` | the file was written, then the provider answered 429 | the provider |
+| 32 `the_aar_writes_a_lesson_after_real_work` | the test read full ticket ids; the command prints short ones | the test |
+| 37 `a_stuck_assignment_is_reported` | the watchdog cleared the fault it had just written | the product (D26) |
+| 8 `the_worker_can_finish_with_any_report_kind` | the model named `ready` when told to name no kind | the model (the case was dropped, D27) |
+| 41 `a_followup_during_active_work_reaches_the_next_worker` | the follow-up reached the worker (the file was on disk); the reply never came | the provider |
+
+Two of them were false greens, and they are the reason the suite now asserts
+on effects: the doctor and the door passed with no work done at all, because
+a 429 had ended the turn before the file was written.
+
 It is on demand, never in CI: a provider call costs money and a model's mood
 is not a build input. `make release-check` runs it by hand before a release.
 
 ### 9.3 The fix log
 
-The journey found six defects. Each one is fixed in its own commit, with a
+The journey found eight defects. Each one is fixed in its own commit, with a
 decision entry, and each one has a deterministic regression in the fast mock
 suite (`tests/e2e_user_journey.rs`) — except D1b, whose race cannot be made
 deterministic with the mock brain, so its guard is a kernel unit test.
@@ -328,14 +350,26 @@ deterministic with the mock brain, so its guard is a kernel unit test.
 | A stopped ticket left no trace | 25, 39 | `rushd status` shows the ended tickets by outcome | D21 |
 | The assessor's decision was stored and printed nowhere | 40 | `rushd status` shows the decisions by outcome | D22 |
 | The work root was created with the default mode | 29 | `rushd init` restricts it to the owner | D23 |
+| The watchdog cleared the fault it had just written | 37 | the fault stays until the ticket ends or a new worker shows a sign of life, and the watch runs first in a pass | D26 |
+| A malformed answer ended the work as "waiting" | 11 | an answer with no tool, and a report with no kind, are observations: the worker is told and answers again | D27 |
 
 ### 9.4 The honest limits
 
 - **A model that does not comply is not a product bug.** Every failure says
   which it was: the transcript shows whether the model made the call.
+- **The provider can rate-limit.** A `429 Too Many Requests` is not a product
+  bug and not a test bug: the runner asks the provider once before the run, so
+  a provider that cannot answer is named before 41 scenarios burn their
+  deadlines.
 - **The assessor is invisible in the store.** It writes a `decision` row and
   no message row, so the suite prints the worker steps it can prove and
   states the total calls as an estimate.
+- **A spilled output is read head-first.** The `blob` tool returns the head of
+  a spilled output; paging through the rest is not in v0.1, so a worker that
+  must read past the head cannot.
+- **Scenario 37 depends on the pass interval.** The watchdog sees a stale
+  assignment on its next pass, so the scenario sets `PASS_SECS 10` and waits
+  for more passes than it needs.
 - **The cron tick has no operator entry point.** `sources::tick` is a library
   port with no caller, no daemon schedule and no gate: in v0.1 it is dead
   code, and nothing here pretends to cover it.
@@ -349,7 +383,10 @@ deterministic with the mock brain, so its guard is a kernel unit test.
 - A deleted scenario is deleted from the table in the same pull request.
 - The guide is the entry point for the next person: if a scenario is hard to
   understand here, the scenario is hard to use.
-- Last verified: 2026-12-05 — `./scripts/e2e.sh --serial`: 14 passed, 0
+- Last verified: 2026-12-08 — `./scripts/e2e.sh --serial`: 14 passed, 0
   failed; six consecutive runs (five parallel, one serial) green; the full
   gate green. `./scripts/e2e-real.sh` against `nvidia`: 5 passed, 0 failed
-  (144–185 s on the final code, about 12–15 provider calls).
+  (144–185 s on the final code, about 12–15 provider calls). The
+  whole-product journey against `nvidia`: 41 scenarios, 34 passed and 7
+  failed in 5565 s, every failure classified (§9.2). The two product defects
+  it found (D26, D27) are fixed, each with a regression in the mock suite.
