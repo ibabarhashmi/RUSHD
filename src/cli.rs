@@ -448,15 +448,17 @@ fn cmd_tickets() -> R<i32> {
 
 fn cmd_status() -> R<i32> {
     let conn = open()?;
-    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+    // One way to read a count, and a count that cannot be read is an error:
+    // the status an operator reads must not invent a zero.
+    let count = |sql: &str| -> R<i64> { store::count(&conn, sql) };
     let (due, running, failed) = crate::effects::counts(&conn)?;
     println!("home:      {}", config::home().display());
     println!("brain:     {}", config::brain_spec(&conn));
-    println!("triggers:  {}", count("SELECT COUNT(*) FROM trigger"));
+    println!("triggers:  {}", count("SELECT COUNT(*) FROM trigger")?);
     println!(
         "tickets:   {} open / {} ended",
-        count("SELECT COUNT(*) FROM ticket WHERE state='open'"),
-        count("SELECT COUNT(*) FROM ticket WHERE state='ended'")
+        count("SELECT COUNT(*) FROM ticket WHERE state='open'")?,
+        count("SELECT COUNT(*) FROM ticket WHERE state='ended'")?
     );
     // The outcomes of the ended tickets: a ticket that was stopped must read
     // as "stopped", not only as gone.
@@ -492,8 +494,8 @@ fn cmd_status() -> R<i32> {
             println!("  {} {}", outcome, n);
         }
     }
-    println!("reports:   {}", count("SELECT COUNT(*) FROM report"));
-    println!("memories:  {}", count("SELECT COUNT(*) FROM memory"));
+    println!("reports:   {}", count("SELECT COUNT(*) FROM report")?);
+    println!("memories:  {}", count("SELECT COUNT(*) FROM memory")?);
     println!("effects:   {due} due / {running} running / {failed} failed");
     let problems = store::problems(&conn)?;
     if problems.is_empty() {

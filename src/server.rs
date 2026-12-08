@@ -356,24 +356,29 @@ pub fn handle(
             }),
         ),
         ("GET", "/status") => {
-            let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
-            (
-                200,
-                json!({
+            // One way to read a count, and a count that cannot be read is an
+            // error: the door must not answer a store it could not count.
+            let count = |sql: &str| -> crate::Res<i64> { store::count(conn, sql) };
+            let counted = || -> crate::Res<serde_json::Value> {
+                Ok(json!({
                     "ok": true,
                     "at": util::now(),
-                    "tickets": {"open": count("SELECT COUNT(*) FROM ticket WHERE state='open'"),
-                                "ended": count("SELECT COUNT(*) FROM ticket WHERE state='ended'")},
-                    "evals": {"queued": count("SELECT COUNT(*) FROM eval WHERE state='queued'"),
-                              "running": count("SELECT COUNT(*) FROM eval WHERE state='running'")},
-                    "triggers": count("SELECT COUNT(*) FROM trigger"),
-                    "memories": count("SELECT COUNT(*) FROM memory"),
-                    "effects": {"due": count("SELECT COUNT(*) FROM effect WHERE state='due'"),
-                                "running": count("SELECT COUNT(*) FROM effect WHERE state='running'"),
-                                "failed": count("SELECT COUNT(*) FROM effect WHERE state='failed'")},
-                    "problems": store::problems(conn).unwrap_or_default().len()
-                }),
-            )
+                    "tickets": {"open": count("SELECT COUNT(*) FROM ticket WHERE state='open'")?,
+                                "ended": count("SELECT COUNT(*) FROM ticket WHERE state='ended'")?},
+                    "evals": {"queued": count("SELECT COUNT(*) FROM eval WHERE state='queued'")?,
+                              "running": count("SELECT COUNT(*) FROM eval WHERE state='running'")?},
+                    "triggers": count("SELECT COUNT(*) FROM trigger")?,
+                    "memories": count("SELECT COUNT(*) FROM memory")?,
+                    "effects": {"due": count("SELECT COUNT(*) FROM effect WHERE state='due'")?,
+                                "running": count("SELECT COUNT(*) FROM effect WHERE state='running'")?,
+                                "failed": count("SELECT COUNT(*) FROM effect WHERE state='failed'")?},
+                    "problems": store::problems(conn)?.len()
+                }))
+            };
+            match counted() {
+                Ok(body) => (200, body),
+                Err(e) => (500, json!({"ok": false, "error": e.to_string()})),
+            }
         }
         ("GET", "/tickets") => {
             let tickets: Vec<serde_json::Value> = kernel::open_tickets(conn)
@@ -618,6 +623,21 @@ mod tests {
         let req = request("GET", "/status", "", &[]);
         let (status, body) = handle(&mut conn, &req, Some("secret"));
         assert_eq!(status, 401);
+        assert_eq!(body["ok"], false);
+    }
+
+    #[test]
+    fn the_status_refuses_to_count_a_broken_store() {
+        // A count that cannot be read is an error: the door must not answer
+        // zeros for a store it could not count.
+        let mut conn = mem();
+        conn.execute("DROP TABLE trigger", []).unwrap();
+        let req = authed("GET", "/status", "", &[]);
+        let (status, body) = handle(&mut conn, &req, Some("secret"));
+        assert_eq!(
+            status, 500,
+            "the door must not answer a store it cannot count"
+        );
         assert_eq!(body["ok"], false);
     }
 
