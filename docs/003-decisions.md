@@ -777,3 +777,19 @@ exactly the answer the kernel could not read. A missing kind now says what is
 missing and the worker still has turns to answer again. A worker that never
 answers ends as a visible failure ("turn budget exhausted"), never as a silent
 "waiting".
+
+## D28 — A count that cannot be read is an error, everywhere
+
+**Decision.** The aar, the CLI status and the door's status read their
+counters through `store::count` and propagate the error. The door answers
+`500` when it cannot count; the CLI and the aar fail. No counter is a silent
+zero.
+
+**Why.** `store::count` was introduced so that one place reads a count and a
+count that cannot be read is an error — but the aar kept a closure of its
+own that folded a broken query into zero, and the two status surfaces did the
+same. A store that could not be counted therefore showed "0 tickets" and "0
+reports" instead of saying it was broken. These are the screens an operator
+reads when something has gone wrong: a zero they invented is worse than a
+failure, because it says "nothing happened" when the truth is "I could not
+look".

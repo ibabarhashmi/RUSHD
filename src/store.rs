@@ -209,6 +209,9 @@ pub fn emit(
 ///
 /// One place reads a count, so a count that cannot be read is an error and
 /// not a silent zero.
+///
+/// The sql is a literal, never built from input: the helper takes no
+/// parameters, so a count cannot become an injection.
 pub fn count(conn: &Connection, sql: &str) -> R<i64> {
     Ok(conn.query_row(sql, [], |r| r.get(0))?)
 }
@@ -434,8 +437,8 @@ mod tests {
         // An idle daemon must not pay for a durable write on every pass.
         let mut conn = mem();
         clear_problem(&mut conn, "stuck", "ticket-a").unwrap();
-        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
-        assert_eq!(rows, 0, "nothing to clear, nothing written");
+        let n = rows(&conn, "SELECT COUNT(*) FROM problem");
+        assert_eq!(n, 0, "nothing to clear, nothing written");
     }
 
     #[test]
@@ -445,8 +448,8 @@ mod tests {
         let mut conn = mem();
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
         problem_once(&mut conn, "pass", "runtime", "the disk is full").unwrap();
-        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
-        assert_eq!(rows, 1, "one row per fault");
+        let n = rows(&conn, "SELECT COUNT(*) FROM problem");
+        assert_eq!(n, 1, "one row per fault");
     }
 
     #[test]
@@ -462,11 +465,11 @@ mod tests {
             "the provider answered 500 again",
         )
         .unwrap();
-        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
+        let n = rows(&conn, "SELECT COUNT(*) FROM problem");
         let text: String = conn
             .query_row("SELECT text FROM problem WHERE cleared=0", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(rows, 1, "one row per fault");
+        assert_eq!(n, 1, "one row per fault");
         assert_eq!(
             text, "the provider answered 500 again",
             "the row carries the latest wording"
@@ -480,8 +483,8 @@ mod tests {
         let mut conn = mem();
         problem_once(&mut conn, "effect", "a:1", "the disk is full").unwrap();
         problem_once(&mut conn, "effect", "b:2", "the disk is full").unwrap();
-        let rows = rows(&conn, "SELECT COUNT(*) FROM problem");
-        assert_eq!(rows, 2, "the reference is part of the fault");
+        let n = rows(&conn, "SELECT COUNT(*) FROM problem");
+        assert_eq!(n, 2, "the reference is part of the fault");
     }
 
     #[test]

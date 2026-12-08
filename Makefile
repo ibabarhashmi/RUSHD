@@ -8,6 +8,8 @@ check:
 	@./scripts/gate.sh
 
 ## release-check — the release gate: the acceptance gate plus the whole-product journey.
+## It needs a provider key in the environment, and it costs money: the journey
+## calls a real model for every scenario.
 release-check: check
 	@./scripts/e2e-whole.sh
 
