@@ -465,9 +465,13 @@ fn outbox_has(path: &std::path::Path, id: &str) -> R<bool> {
 
 /// One pass: start queued evals, run due effects, then a light watchdog.
 pub fn pass(conn: &mut Connection, inline_launch: bool) -> R<(usize, usize)> {
+    // The watch comes first: it is cheap, and a slow effect (a compression
+    // that asks the provider) must not delay the report of a worker that went
+    // quiet.  The operator hears about a stuck worker in one pass, not after
+    // the next provider call.
+    watchdog_light(conn)?;
     let started = kernel::evaluate_due(conn)?;
     let ran = drain(conn, 16, inline_launch)?;
-    watchdog_light(conn)?;
     Ok((started, ran))
 }
 
@@ -590,9 +594,7 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
     // A running assignment that has gone quiet for too long is not making
     // progress.  The heartbeat (the assignment's `started_at`, refreshed each
     // turn) is the liveness signal: a worker thread shares the process id.
-    let mut live_tickets: Vec<String> = Vec::new();
     for (assignment, ticket, _pid, _started) in kernel::running_assignments(conn)? {
-        live_tickets.push(ticket.clone());
         let age = kernel::assignment_age(conn, &assignment)?;
         if age > settings.stuck_secs {
             let why = format!("no sign of life for {}s", age);
@@ -613,13 +615,40 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
             store::emit(conn, "watchdog.repair", Some(&ticket), json!({"why": why}))?;
         }
     }
-    // A fault that is over must not hold the release gate red.  An assignment
-    // that is no longer running cannot be stuck, so its row is cleared: the
-    // fault named one ticket, and only that ticket is cleared with it.
+    // A fault that is over must not hold the release gate red.  The
+    // watchdog's own report ends the assignment it flagged, so "no running
+    // assignment" is not proof that the fault is over: the ticket is still
+    // waiting for the person.  The fault is over when the ticket ended, or
+    // when a new worker shows a sign of life.
+    let progressing: Vec<String> = kernel::running_assignments(conn)?
+        .into_iter()
+        .filter_map(|(assignment, ticket, _pid, _started)| {
+            let age = kernel::assignment_age(conn, &assignment).ok()?;
+            (age <= settings.stuck_secs).then_some(ticket)
+        })
+        .collect();
     for (code, reference, _text, _at) in store::problems(conn)? {
-        if code == "stuck" && !live_tickets.contains(&reference) {
-            store::clear_problem(conn, "stuck", &reference)?;
+        if code != "stuck" {
+            continue;
         }
+        // A new worker that shows a sign of life: the fault is over.
+        if progressing.contains(&reference) {
+            store::clear_problem(conn, "stuck", &reference)?;
+            continue;
+        }
+        // The ticket is still open: nobody has answered it yet, so the fault
+        // stands and the gate stays red.
+        let open: Option<String> = conn
+            .query_row(
+                "SELECT state FROM ticket WHERE id=?1",
+                rusqlite::params![&reference],
+                |r| r.get(0),
+            )
+            .ok();
+        if open.as_deref() == Some("open") {
+            continue;
+        }
+        store::clear_problem(conn, "stuck", &reference)?;
     }
     // Compression backlog: keep the tree from falling behind the log.
     let scopes: Vec<String> = {
@@ -734,6 +763,96 @@ mod tests {
         watchdog_light(&mut conn).unwrap();
         let open = rows(&conn, "SELECT COUNT(*) FROM problem WHERE cleared=0");
         assert_eq!(open, 0, "the fault is over");
+    }
+
+    /// A ticket and a worker that went quiet: the assignment is old, the
+    /// ticket is still open, and nobody has answered it.
+    fn a_quiet_worker(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO ticket(id,title,state,stage,mandate,origin,thread,scope,created_at)
+             VALUES('tkt_quiet','the work','open','working','do it','trg_1','cli:main',
+                    'project:e2e','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assignment(id,ticket,state,pid,started_at)
+             VALUES('asg_quiet','tkt_quiet','running',1,?1)",
+            rusqlite::params![crate::util::iso(crate::util::unix_now() - 2_000)],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_stuck_fault_survives_the_watchdogs_own_report() {
+        // The watchdog reports the quiet worker and ends its assignment.  The
+        // fault must stay: the ticket is still open and the person has not
+        // answered it, so the operator must keep seeing the fault.
+        let mut conn = mem();
+        a_quiet_worker(&conn);
+        watchdog_light(&mut conn).unwrap();
+        let open = rows(
+            &conn,
+            "SELECT COUNT(*) FROM problem WHERE cleared=0 AND code='stuck'",
+        );
+        assert_eq!(open, 1, "the fault must stand until the person answers");
+        // The next pass must not clear it either.
+        watchdog_light(&mut conn).unwrap();
+        let open = rows(
+            &conn,
+            "SELECT COUNT(*) FROM problem WHERE cleared=0 AND code='stuck'",
+        );
+        assert_eq!(open, 1, "the fault must stand across passes");
+    }
+
+    #[test]
+    fn a_new_worker_clears_the_stuck_fault() {
+        // The person answered and a new worker took over: the fault is over.
+        let mut conn = mem();
+        a_quiet_worker(&conn);
+        watchdog_light(&mut conn).unwrap();
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT COUNT(*) FROM problem WHERE cleared=0 AND code='stuck'"
+            ),
+            1,
+            "the fault is written"
+        );
+        conn.execute(
+            "INSERT INTO assignment(id,ticket,state,pid,started_at)
+             VALUES('asg_new','tkt_quiet','running',1,?1)",
+            rusqlite::params![crate::util::now()],
+        )
+        .unwrap();
+        watchdog_light(&mut conn).unwrap();
+        let open = rows(
+            &conn,
+            "SELECT COUNT(*) FROM problem WHERE cleared=0 AND code='stuck'",
+        );
+        assert_eq!(
+            open, 0,
+            "a worker that shows a sign of life clears the fault"
+        );
+    }
+
+    #[test]
+    fn an_ended_ticket_clears_the_stuck_fault() {
+        // The ticket ended: nobody waits for it any more.
+        let mut conn = mem();
+        a_quiet_worker(&conn);
+        watchdog_light(&mut conn).unwrap();
+        conn.execute(
+            "UPDATE ticket SET state='ended', outcome='stopped' WHERE id='tkt_quiet'",
+            [],
+        )
+        .unwrap();
+        watchdog_light(&mut conn).unwrap();
+        let open = rows(
+            &conn,
+            "SELECT COUNT(*) FROM problem WHERE cleared=0 AND code='stuck'",
+        );
+        assert_eq!(open, 0, "an ended ticket cannot be stuck");
     }
 
     #[test]

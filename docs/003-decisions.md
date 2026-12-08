@@ -745,3 +745,17 @@ could not tell `ReportKind::Ready` from a typo, and an unknown kind was
 caught at runtime, after the worker had already finished its turn. The enum
 makes the illegal states unrepresentable: the kind is checked where it is
 parsed, not where it is used.
+
+## D26 — A fault lasts until the work is over, not until the row is gone
+
+**Decision.** The watchdog's `stuck` fault stays until the ticket ended or a
+new worker shows a sign of life, and the watch runs first in a daemon pass.
+
+**Why.** The watchdog reports a quiet worker and ends its assignment. The next
+pass then saw "no running assignment" and cleared the fault, so the operator
+saw a stuck worker for one pass only — and the release gate stayed green while
+the work was stuck. The fault is about the *ticket*, not about the assignment
+the watchdog happened to end. The watch also ran after the effects, and an
+effect that asks the provider (a compression) could hold the pass for the
+provider's whole deadline: the operator heard about a quiet worker minutes
+late, or not at all. The watch is cheap, so it goes first.

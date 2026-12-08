@@ -847,3 +847,71 @@ fn a_stopped_ticket_is_visible_in_the_status() {
         status
     );
 }
+
+#[test]
+fn a_quiet_worker_is_named_and_the_fault_stays() {
+    let home = Home::new("quiet");
+    home.ok(&["init"]);
+    home.ok(&["config", "STUCK_SECS", "5"]);
+    let door = Door::open(&home);
+
+    // A ticket with work on it.
+    let trigger = door.post("/trigger", "{\"text\":\"rushd do the thing\"}");
+    assert_eq!(trigger.code, 200, "trigger: {}", trigger.body);
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            home.count("SELECT COUNT(*) FROM ticket") >= 1
+        }),
+        "the ticket must exist:\n{}",
+        door.daemon.log()
+    );
+    let ticket: String = home
+        .conn()
+        .query_row("SELECT id FROM ticket LIMIT 1", [], |r| r.get(0))
+        .expect("a ticket");
+
+    // A worker that went quiet: the assignment is old and its pid is dead.
+    // No model is that slow, so the harness writes the row.
+    home.conn()
+        .execute(
+            "INSERT INTO assignment(id,ticket,state,pid,started_at)
+             VALUES('asg_quiet',?1,'running',1,
+                    strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds'))",
+            rusqlite::params![&ticket],
+        )
+        .expect("the quiet assignment is written");
+
+    // The watchdog names it.  The status line is the witness: the home path
+    // carries the tag, so a bare `contains("stuck")` would pass without any
+    // fault line.
+    let named = wait_until(Duration::from_secs(60), || {
+        home.ok(&["status"])
+            .lines()
+            .any(|l| l.trim_start().starts_with("stuck "))
+    });
+    assert!(
+        named,
+        "the watchdog must report the quiet worker:\n{}",
+        door.daemon.log()
+    );
+
+    // The fault stays: the watchdog's own report ends the assignment, and
+    // that is not the end of the fault.  The ticket is still open, so the
+    // operator must keep seeing it.
+    std::thread::sleep(Duration::from_secs(8));
+    let status = home.ok(&["status"]);
+    assert!(
+        status.lines().any(|l| l.trim_start().starts_with("stuck ")),
+        "the fault must survive the watchdog's own report:\n{}",
+        status
+    );
+
+    // The release gate is red while the fault stands.
+    let doctor = home.run(&["doctor", "--strict"]);
+    assert!(
+        !doctor.status.success(),
+        "an open fault must hold the gate red:\n{}{}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+}
