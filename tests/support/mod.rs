@@ -569,6 +569,9 @@ pub fn try_http(
 /// Poll with a deadline.  Never a fixed sleep that hopes: every wait in these
 /// suites ends when the thing it waits for happens, or when the deadline says
 /// the test is broken.
+///
+/// The interval is a quarter of a second: a poll that runs a command starts a
+/// process, and a 25 ms poll starts hundreds of them while it waits.
 pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     loop {
@@ -578,7 +581,7 @@ pub fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> boo
         if start.elapsed() >= timeout {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
@@ -593,6 +596,17 @@ pub const PROBE_DEADLINE: u64 = 240;
 pub const WORK_DEADLINE: u64 = 600;
 /// A scenario: the whole story.
 pub const SCENARIO_DEADLINE: u64 = 900;
+
+/// The output of a command that may not have run yet.  A poll must not
+/// assert inside the loop: a command that failed is "not yet", and the
+/// scenario says what failed once, at the end.
+pub fn try_out(home: &Home, args: &[&str]) -> String {
+    let out = home.run(args);
+    if !out.status.success() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
 
 /// The marker.  A fixed constant the model is asked to carry: the assertions
 /// read the marker, never the prose around it.
