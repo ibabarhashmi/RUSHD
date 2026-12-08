@@ -793,3 +793,24 @@ reports" instead of saying it was broken. These are the screens an operator
 reads when something has gone wrong: a zero they invented is worse than a
 failure, because it says "nothing happened" when the truth is "I could not
 look".
+
+## D29 — A provider that says "come back" is asked again
+
+**Decision.** The HTTP brain retries a call the provider answered with `429`
+or `5xx`: up to three attempts, waiting 2 s and then 4 s. A refusal (`401`,
+`404`), a malformed answer, a local disk failure and a timeout are final.
+Every attempt together stay inside one budget (210 s), and one attempt may
+not outlive what is left of it.
+
+**Why.** The whole-product run hit `429 Too Many Requests` twice in one
+afternoon, and each time the turn died on the first refusal: the worker
+reported a brain error, the ticket went to a person, and the work stopped for
+a reason the provider itself had called temporary. The kernel already retries
+a durable effect with backoff, and it already knows the difference between a
+transient fault and a domain bug — but the model call, the one call that
+touches the outside world on every turn, had no such notion. Asking again is
+what the provider asked for, and the budget keeps the retry from becoming a
+new way to hang: a call that keeps failing still fails, and it says how many
+attempts it took. A refusal is not retried on purpose — a wrong key or a
+retired model will answer the same way every time, and a turn's budget is
+not there to spend on a certainty.
