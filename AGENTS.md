@@ -60,6 +60,11 @@ Context compaction is not allowed to lose state. This is enforced, not advised.
 
 ## Working style
 
+- **Branch contract.** `v0.2` is the working branch: all dev, R&D and testing
+  happens there, and it may be rough. `main` is the release surface: it stays
+  polished and presentable at all times, even right after a merge. Work on
+  `v0.2`; open a PR into `main` only when the work is release-ready, and a
+  merge must carry green gates, a clear probe run and an updated CHANGELOG.
 - State assumptions; ask only when a fork changes the build materially.
 - Small, reviewable commits. Conventional commit messages.
 - Branch from `origin/main`. Local `main` mirrors it. Never rewrite published
