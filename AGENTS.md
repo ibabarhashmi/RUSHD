@@ -31,6 +31,9 @@ workflow and are not tracked. Keep them out of commits.
    Improvement happens through memory and the eval gate.
 6. **Gates before claims.** Never say "done" without the gate output pasted.
    `cargo run -- eval all` and `cargo run -- doctor --strict` must be green.
+   Local gates prove the tree; only the remote run proves the push. After
+   pushing to main, run `gh run list --branch main --limit 1` and confirm
+   every job, including dependency audit, is green before reporting done.
 
 ## Compaction protocol — ENFORCED
 
