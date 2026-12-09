@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to Rushd are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the project does not
+use semantic versioning yet, because the v0.1 surface is closed and new
+capability arrives through the eval gate, not through version bumps.
+
+## v0.2 — 2026-12-09
+
+The whole-product release: real brains end to end, measured, with the guards
+that make them safe.
+
+### Added
+- Whole-product e2e suites: `tests/e2e_whole_product.rs`,
+  `tests/e2e_real_brain.rs`, `tests/e2e_user_journey.rs`, with their runners
+  (`scripts/e2e-whole.sh`, `scripts/e2e-real.sh`, `scripts/e2e.sh`) and the
+  guide `docs/004-e2e-testing.md`.
+- Measurement integrity: a corrupt state row fails loudly. Strict and lenient
+  kv reads are pinned by a build-time scanner (`tests/measurement_integrity.rs`).
+- Two new doctor invariants (I6, I6b): one running assignment per ticket, each
+  showing a sign of life.
+- Decision record for the real-brain work: `docs/003-decisions.md`.
+
+### Fixed
+- The watchdog's fault survives its own report.
+- A malformed model answer is an observation, not a silent finish.
+- A count that cannot be read is an error; one count helper everywhere.
+- A provider that answers "come back later" is asked again.
+- The whole-product runner stops the daemons it started.
+- `serde_json` moved to 1.0.157, past three RUSTSEC advisories
+  (RUSTSEC-2026-0659, RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
+## v0.1 — 2026-12-01
+
+The first open-source release: the kernel, complete and gated.
+
+### Added
+- Memory: append-only log, aligned power-of-two blocks, budgeted cover,
+  wake / recall / zoom / nap / forget.
+- Kernel: receive, gate, eval, decide, accept, ticket, input, report, reply.
+- Effects: durable queue, coalescing, backoff, crash requeue.
+- Worker: isolated directory, bounded tool loop, one report per turn.
+- Tools: bash, read, write, edit, glob, grep, http, note, recall, blob, finish.
+- Brain adapters: mock, `cli:*`, `openai:*`, ollama, local, nvidia, gemini,
+  anthropic — one provider table.
+- Sources: file tail, HTTP poll, cron tick.
+- Server: `/health`, `/status`, `/tickets`, `/memory`, `/trigger`.
+- CLI: init, wake, note, recall, zoom, nap, forget, config, brain, ask,
+  trigger, poll, serve, status, tickets, doctor, eval, aar, handoff.
+- Doctor: invariants I0–I10 with strict mode.
+- Evals: memory, kernel, effects, e2e, crash, adversarial, live.
+- Handoff generator in Rust; `rushd handoff --check` hard gate; `make check`
+  wires it.
