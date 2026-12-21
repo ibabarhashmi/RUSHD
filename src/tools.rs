@@ -15,56 +15,67 @@ pub const READ_CAP_BYTES: u64 = 512 * 1024;
 pub const WRITE_CAP_BYTES: usize = 1_000_000;
 
 /// Replace the first occurrence of `old` with `new` in the file at `path`.
-/// Streams the file to avoid loading it entirely into memory.
+/// Streams the file so a large file never sits in memory.
 fn edit_file(path: &Path, old: &str, new: &str) -> R<()> {
-    use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-    // Open the source file.
+    use std::io::{BufReader, BufWriter, Read, Write};
+    if old.is_empty() {
+        return crate::die("edit: `old` must not be empty");
+    }
     let src = std::fs::File::open(path)
         .map_err(|e| crate::Error::Msg(format!("edit {}: {}", path.display(), e)))?;
     let mut reader = BufReader::new(src);
-    // Create a temp file in the same directory for atomic replacement.
     let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
     let dst = std::fs::File::create(&tmp_path)
         .map_err(|e| crate::Error::Msg(format!("edit temp {}: {}", tmp_path.display(), e)))?;
     let mut writer = BufWriter::new(dst);
-    let mut buffer = String::new();
+    let old_bytes = old.as_bytes();
+    let mut window: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
     let mut found = false;
-    let mut total_written = 0usize;
-    // Read line by line to find the match, respecting the read cap for the search window.
-    // We accumulate lines until we either find the match or exceed the cap.
-    while !found && total_written < READ_CAP_BYTES as usize {
-        buffer.clear();
-        let bytes_read = reader.read_line(&mut buffer)?;
-        if bytes_read == 0 {
-            break; // EOF
+    let result: R<()> = (|| {
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if found {
+                writer.write_all(&chunk[..n])?;
+                continue;
+            }
+            window.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = window.windows(old_bytes.len()).position(|w| w == old_bytes) {
+                writer.write_all(&window[..pos])?;
+                writer.write_all(new.as_bytes())?;
+                writer.write_all(&window[pos + old_bytes.len()..])?;
+                window.clear();
+                found = true;
+            } else {
+                // Keep only the bytes that could start a match across chunks.
+                let keep = old_bytes.len().saturating_sub(1);
+                if window.len() > keep {
+                    let flush = window.len() - keep;
+                    writer.write_all(&window[..flush])?;
+                    window.drain(..flush);
+                }
+            }
         }
-        total_written += bytes_read;
-        if buffer.contains(old) {
-            // Found the match in this line. Do the replacement.
-            let replaced = buffer.replacen(old, new, 1);
-            writer.write_all(replaced.as_bytes())?;
-            found = true;
-        } else {
-            writer.write_all(buffer.as_bytes())?;
+        if !found {
+            return crate::die(format!(
+                "edit: `{}` not found in {}",
+                util::clip(old, 80),
+                path.display()
+            ));
         }
-    }
-    if !found {
-        // Match not found within the read cap. The rest of the file is irrelevant;
-        // the old text simply isn't there (or is beyond the cap, which we treat as not found).
-        // Clean up temp file and return error.
+        writer.write_all(&window)?;
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        drop(writer);
         let _ = std::fs::remove_file(&tmp_path);
-        return crate::die(format!(
-            "edit: `{}` not found in {}",
-            util::clip(old, 80),
-            path.display()
-        ));
+        return Err(e);
     }
-    // Stream the rest of the file without loading it into memory.
-    let mut rest = Vec::new();
-    reader.read_to_end(&mut rest)?;
-    writer.write_all(&rest)?;
-    writer.flush()?;
-    // Atomic replace.
+    drop(writer);
     std::fs::rename(&tmp_path, path)?;
     Ok(())
 }
@@ -244,6 +255,7 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
             } else {
                 root.parent().unwrap_or(&ctx.dir).to_path_buf()
             };
+            let dir = ctx.dir.clone();
             let mut check = |p: &Path| {
                 if out.len() >= 200 {
                     return;
@@ -259,7 +271,7 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
                         if util::loose_match(&pattern, line) {
                             out.push(format!(
                                 "{}:{}: {}",
-                                p.strip_prefix(&ctx.dir).unwrap_or(p).display(),
+                                p.strip_prefix(&dir).unwrap_or(p).display(),
                                 i + 1,
                                 util::clip(line.trim(), 300)
                             ));
@@ -273,7 +285,8 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
             if root.is_file() {
                 check(&root);
             } else {
-                walk(&start, &ctx.dir, 0, &mut check);
+                let base = start.clone();
+                walk(&start, &start, 0, &mut |rel| check(&base.join(rel)));
             }
             Ok(if out.is_empty() {
                 "no match".into()
@@ -284,7 +297,25 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
         "http" => {
             let url = str_arg(args, "url")?;
             crate::egress::check(&url, &ctx.settings)?;
-            let out = Command::new("curl")
+            let mut cmd = Command::new("curl");
+            for p in crate::config::PROVIDERS {
+                cmd.env_remove(p.key_env);
+            }
+            for name in [
+                "RUSHD_TOKEN",
+                "RUSHD_BRAIN_CMD",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+            ] {
+                cmd.env_remove(name);
+            }
+            let out = cmd
                 .args([
                     "-sS",
                     "--proto",
@@ -301,9 +332,6 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
                     "30",
                     &url,
                 ])
-                .env_remove("http_proxy")
-                .env_remove("https_proxy")
-                .env_remove("all_proxy")
                 .output()?;
             if !out.status.success() {
                 return crate::die(format!(
@@ -652,6 +680,44 @@ mod tests {
             scope: "global".into(),
             settings: Settings::default(),
         }
+    }
+
+    #[test]
+    fn grep_finds_matches_inside_the_ticket_directory() {
+        let dir = scratch("grep");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "first NEEDLE here\n").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "another NEEDLE\n").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
+        let ctx = ctx_for(&conn, &dir);
+        let out = run(&ctx, "grep", &json!({"pattern": "NEEDLE", "path": "."})).unwrap();
+        assert!(out.contains("a.txt:1:"), "grep output: {}", out);
+        assert!(out.contains("sub/b.txt:1:"), "grep output: {}", out);
+        let one = run(&ctx, "grep", &json!({"pattern": "NEEDLE", "path": "a.txt"})).unwrap();
+        assert!(one.contains("a.txt:1:"), "file grep output: {}", one);
+        let sub = run(&ctx, "grep", &json!({"pattern": "NEEDLE", "path": "sub"})).unwrap();
+        assert!(sub.contains("sub/b.txt:1:"), "subdir grep output: {}", sub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_replaces_a_multi_line_string() {
+        let dir = scratch("edit-multiline");
+        let path = dir.join("code.txt");
+        std::fs::write(&path, "head\nline one\nline two\ntail\n").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
+        let ctx = ctx_for(&conn, &dir);
+        run(
+            &ctx,
+            "edit",
+            &json!({"path": "code.txt", "old": "line one\nline two", "new": "merged\nlines"}),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "head\nmerged\nlines\ntail\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
