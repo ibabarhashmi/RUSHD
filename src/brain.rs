@@ -298,7 +298,7 @@ impl CliBrain {
         let mut cmd: Vec<String> = match self.preset.as_str() {
             "opencode" => vec!["opencode".into(), "run".into()],
             "claude" => vec!["claude".into(), "-p".into()],
-            "codex" => vec!["codex".into(), "exec".into()],
+            "codex" => vec!["codex".into(), "exec".into(), "-".into()],
             other => split_command(other)?,
         };
         if !self.model.is_empty() && self.preset == "opencode" {
@@ -327,14 +327,31 @@ impl Brain for CliBrain {
         }
         let mut cmd = self.command()?;
         let program = cmd.remove(0);
-        cmd.push(prompt);
-        let out = Command::new(&program)
+        // The prompt carries memory and tool output: stdin keeps it out of
+        // the process table.
+        let mut command = Command::new(&program);
+        command
             .args(&cmd)
-            .stdin(Stdio::null())
-            .env_remove("RUSHD_TOKEN")
-            .env_remove("RUSHD_BRAIN_CMD")
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for p in crate::config::PROVIDERS {
+            command.env_remove(p.key_env);
+        }
+        command.env_remove("RUSHD_TOKEN");
+        command.env_remove("RUSHD_BRAIN_CMD");
+        let mut child = command
+            .spawn()
             .map_err(|e| crate::Error::Msg(format!("brain `{}` not runnable: {}", program, e)))?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| crate::Error::Msg(format!("brain `{}`: no stdin", program)))?
+            .write_all(prompt.as_bytes())
+            .map_err(|e| crate::Error::Msg(format!("brain `{}`: {}", program, e)))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| crate::Error::Msg(format!("brain `{}`: {}", program, e)))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             return crate::die(format!(
@@ -945,6 +962,86 @@ impl Brain for HttpBrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_brain_keeps_secrets_out_of_argv_and_the_child_environment() {
+        let _lock = crate::evals::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rushd-cli-brain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-brain.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "$RUSHD_TEST_ARGS"
+cat > "$RUSHD_TEST_STDIN"
+{
+  if [ -n "$OPENAI_API_KEY" ]; then echo OPENAI; fi
+  if [ -n "$RUSHD_TOKEN" ]; then echo TOKEN; fi
+} > "$RUSHD_TEST_ENV"
+printf '%s' '{"thought":"","tool":"finish","args":{"kind":"ready","text":"ok"}}'
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let names = [
+            "RUSHD_BRAIN_CMD",
+            "OPENAI_API_KEY",
+            "RUSHD_TOKEN",
+            "RUSHD_TEST_ARGS",
+            "RUSHD_TEST_STDIN",
+            "RUSHD_TEST_ENV",
+        ];
+        let prev: Vec<_> = names.iter().map(|n| (*n, std::env::var(n).ok())).collect();
+        std::env::set_var("RUSHD_BRAIN_CMD", &script);
+        std::env::set_var("OPENAI_API_KEY", "sk-test-secret");
+        std::env::set_var("RUSHD_TOKEN", "door-secret");
+        std::env::set_var("RUSHD_TEST_ARGS", dir.join("args"));
+        std::env::set_var("RUSHD_TEST_STDIN", dir.join("stdin"));
+        std::env::set_var("RUSHD_TEST_ENV", dir.join("env"));
+        let brain = CliBrain {
+            preset: "custom".into(),
+            model: String::new(),
+        };
+        let res = brain.step("SECRET-PROMPT", &[], &[]);
+        for (n, v) in &prev {
+            match v {
+                Some(v) => std::env::set_var(n, v),
+                None => std::env::remove_var(n),
+            }
+        }
+        res.expect("the scripted brain answers");
+        let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+        let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap_or_default();
+        let env = std::fs::read_to_string(dir.join("env")).unwrap_or_default();
+        assert!(
+            !args.contains("SECRET-PROMPT"),
+            "the prompt leaked into argv: {}",
+            args
+        );
+        assert!(
+            stdin.contains("SECRET-PROMPT"),
+            "the prompt must arrive on stdin: {:?}",
+            stdin
+        );
+        assert!(
+            !env.contains("OPENAI"),
+            "the child inherited a provider key: {}",
+            env
+        );
+        assert!(
+            !env.contains("TOKEN"),
+            "the child inherited RUSHD_TOKEN: {}",
+            env
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_nvidia_spec_builds_a_nim_brain() {
