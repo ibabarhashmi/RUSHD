@@ -816,3 +816,33 @@ new way to hang: a call that keeps failing still fails, and it says how many
 attempts it took. A refusal is not retried on purpose — a wrong key or a
 retired model will answer the same way every time, and a turn's budget is
 not there to spend on a certainty.
+
+## D30 — The egress rule pins the address it checked
+
+**Decision.** An egress check resolves a public hostname once and returns a
+`curl --resolve` pin. The HTTP tool and the HTTP source pass that pin to
+curl, so the connection goes to the exact address that passed the internal
+target rule. A hostname that does not resolve is refused.
+
+**Why.** Resolving before checking and then letting curl resolve again leaves
+a time-of-check/time-of-use window: DNS can answer with a public address for
+the check and an internal one for curl. Failing closed on a resolver error
+also stops a broken resolver from turning into an unchecked connection.
+
+**Alternatives.** Checking only after connecting (the connection has already
+reached the internal service). A proxy that owns the resolution (right later,
+heavier now).
+
+## D31 — Scope, stop and brain rows fail loudly
+
+**Decision.** `thread_scope.*`, `stopped.*` and `brain` are read strictly.
+An absent row keeps its default; a malformed or wrong-typed row is an error.
+
+**Why.** These rows decide which memory a worker sees, whether a stopped
+ticket may resume, and which provider is called. Folding a corrupt row into
+"absent" silently switched provider or resumed work a person had withdrawn.
+The only remaining lenient reads are settings (documented default on a bad
+value) and the schema row that already makes doctor complain.
+
+**Alternatives.** Refusing to start on any bad row (a single corrupt row should
+not take down unrelated work; the command that touches it fails instead).

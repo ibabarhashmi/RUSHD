@@ -5,6 +5,28 @@ All notable changes to Rushd are listed here. The format follows
 use semantic versioning yet, because the v0.1 surface is closed and new
 capability arrives through the eval gate, not through version bumps.
 
+## Unreleased
+
+### Fixed
+- Corrupt `thread_scope.*`, `stopped.*` and `brain` rows fail loudly instead
+  of falling back to defaults; the lenient-read allowlist is down to settings
+  and the schema row.
+- Egress checks fail closed on DNS failure and pin the checked address for
+  curl, closing the DNS-rebinding gap.
+- The HTTP door validates the exact local Origin authority, writes the token
+  atomically with mode 0600, and returns 500 when `/tickets` fails.
+- Handoff freshness tracks nested source files recursively.
+- `note` commits its memory row and compress effect in one transaction.
+- `memory::pending` uses a hash set; `ENTRY_CHARS`, `PART_CHARS`,
+  `PART_LINES` and `NAP_BATCH` are wired to their readers.
+- `forget`/`nap` rebuilds the tree in one command again.
+- `parse_opts` rejects unknown options and missing values.
+- Project scopes include a hash of the canonical root, so equal basenames do
+  not collide.
+- Malformed timestamps are rejected instead of parsed loosely.
+- Worker retries classify transient errors by error code and provider status.
+- CI runs gates on `v0.2` as well as `main`.
+
 ## v0.2 — 2026-12-09
 
 The whole-product release: real brains end to end, measured, with the guards
