@@ -157,11 +157,30 @@ pub fn restrict(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(path) {
         let mut perms = meta.permissions();
-        if perms.mode() & 0o077 != 0 {
-            perms.set_mode(0o700);
+        let want = if meta.is_dir() { 0o700 } else { 0o600 };
+        if perms.mode() & 0o777 != want {
+            perms.set_mode(want);
             let _ = std::fs::set_permissions(path, perms);
         }
     }
+}
+
+/// Write a file owner-only from the first byte: no window where another
+/// local user can read it.
+pub fn write_private(path: &Path, bytes: &[u8]) -> R<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    restrict(path);
+    Ok(())
 }
 
 #[cfg(not(unix))]
