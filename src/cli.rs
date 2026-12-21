@@ -100,27 +100,35 @@ struct Opts {
     flags: Vec<(String, String)>,
 }
 
-fn parse_opts(args: &[String], value_flags: &[&str]) -> Opts {
+fn parse_opts(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> R<Opts> {
     let mut positional = Vec::new();
     let mut flags = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a.starts_with("--") {
-            let name = a.trim_start_matches("--").to_string();
-            if value_flags.contains(&name.as_str()) {
-                let value = args.get(i + 1).cloned().unwrap_or_default();
-                flags.push((name, value));
+        if let Some(name) = a.strip_prefix("--") {
+            if value_flags.contains(&name) {
+                let Some(value) = args.get(i + 1) else {
+                    return crate::die(format!("option --{} needs a value", name));
+                };
+                if value.starts_with("--") {
+                    return crate::die(format!("option --{} needs a value", name));
+                }
+                flags.push((name.to_string(), value.clone()));
                 i += 2;
                 continue;
             }
-            flags.push((name, "true".into()));
+            if bool_flags.contains(&name) {
+                flags.push((name.to_string(), "true".into()));
+            } else {
+                return crate::die(format!("unknown option --{}", name));
+            }
         } else {
             positional.push(a.clone());
         }
         i += 1;
     }
-    Opts { positional, flags }
+    Ok(Opts { positional, flags })
 }
 
 impl Opts {
@@ -169,7 +177,7 @@ fn cmd_init() -> R<i32> {
 }
 
 fn cmd_wake(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["scope"]);
+    let o = parse_opts(args, &["scope"], &[])?;
     let part: usize = o
         .positional
         .first()
@@ -186,21 +194,24 @@ fn cmd_wake(args: &[String]) -> R<i32> {
 }
 
 fn cmd_note(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["scope"]);
+    let o = parse_opts(args, &["scope"], &[])?;
     let text = rest(&o.positional);
     if text.is_empty() {
         return crate::die("note needs text: rushd note \"<one line>\"");
     }
-    let conn = open()?;
+    let mut conn = open()?;
     let scope = o.scope();
-    let seq = memory::append(&conn, &scope, &util::today(), &text)?;
-    crate::effects::enqueue(&conn, "compress", &scope, json!({"scope": scope}), 1)?;
+    let seq = store::with_tx(&mut conn, |tx| {
+        let seq = memory::append(tx, &scope, &util::today(), &text)?;
+        crate::effects::enqueue(tx, "compress", &scope, json!({"scope": scope}), 1)?;
+        Ok(seq)
+    })?;
     println!("noted #{} in {}", seq, scope);
     Ok(0)
 }
 
 fn cmd_recall(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["scope"]);
+    let o = parse_opts(args, &["scope"], &[])?;
     let pattern = rest(&o.positional);
     if pattern.is_empty() {
         return crate::die("recall needs a pattern");
@@ -211,7 +222,7 @@ fn cmd_recall(args: &[String]) -> R<i32> {
 }
 
 fn cmd_zoom(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["scope"]);
+    let o = parse_opts(args, &["scope"], &[])?;
     let id = o.positional.first().cloned().unwrap_or_default();
     let (lo, hi) = memory::parse_block(&id)?;
     let conn = open()?;
@@ -220,16 +231,17 @@ fn cmd_zoom(args: &[String]) -> R<i32> {
 }
 
 fn cmd_nap(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["scope"]);
+    let o = parse_opts(args, &["scope"], &[])?;
     let scope = o.scope();
     let mut conn = open()?;
-    let done = loops::compress(&mut conn, &scope, 64)?;
+    let batch = Settings::load(&conn).nap_batch;
+    let done = loops::compress(&mut conn, &scope, batch)?;
     println!("compressed {} block(s) in {}", done, scope);
     Ok(0)
 }
 
 fn cmd_forget(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["scope"]);
+    let o = parse_opts(args, &["scope"], &[])?;
     let id = o.positional.first().cloned().unwrap_or_default();
     let (lo, hi) = memory::parse_block(&id)?;
     let conn = open()?;
@@ -238,7 +250,7 @@ fn cmd_forget(args: &[String]) -> R<i32> {
 }
 
 fn cmd_config(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &[]);
+    let o = parse_opts(args, &[], &[])?;
     let conn = open()?;
     if o.positional.is_empty() {
         let s = Settings::load(&conn);
@@ -273,7 +285,7 @@ fn cmd_config(args: &[String]) -> R<i32> {
 }
 
 fn cmd_brain(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &[]);
+    let o = parse_opts(args, &[], &[])?;
     let conn = open()?;
     if o.positional.first().map(|s| s.as_str()) == Some("set") {
         let spec = o.positional.get(1).cloned().unwrap_or_default();
@@ -303,7 +315,7 @@ fn cmd_brain(args: &[String]) -> R<i32> {
 }
 
 fn cmd_ask(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["thread"]);
+    let o = parse_opts(args, &["thread"], &[])?;
     let text = rest(&o.positional);
     if text.is_empty() {
         return crate::die("ask needs text");
@@ -363,7 +375,7 @@ fn cmd_ask(args: &[String]) -> R<i32> {
 }
 
 fn cmd_trigger(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["source", "thread", "actor"]);
+    let o = parse_opts(args, &["source", "thread", "actor"], &[])?;
     let text = rest(&o.positional);
     if text.is_empty() {
         return crate::die("trigger needs text");
@@ -409,7 +421,7 @@ fn work_hint(conn: &Connection) -> R<String> {
 }
 
 fn cmd_poll(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["file", "url", "thread"]);
+    let o = parse_opts(args, &["file", "url", "thread"], &[])?;
     let thread = o.get("thread").unwrap_or("poll").to_string();
     let mut conn = open()?;
     let got = if let Some(path) = o.get("file") {
@@ -510,7 +522,7 @@ fn cmd_status() -> R<i32> {
 }
 
 fn cmd_serve(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &["http"]);
+    let o = parse_opts(args, &["http"], &[])?;
     let mut conn = open()?;
     if let Some(addr) = o.get("http") {
         // The HTTP door needs the store open for its own threads.
@@ -523,7 +535,7 @@ fn cmd_serve(args: &[String]) -> R<i32> {
 }
 
 fn cmd_doctor(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &[]);
+    let o = parse_opts(args, &[], &["strict"])?;
     let conn = open()?;
     let report = doctor::run(&conn)?;
     print!("{}", report.render());
@@ -536,7 +548,7 @@ fn cmd_doctor(args: &[String]) -> R<i32> {
 }
 
 fn cmd_eval(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &[]);
+    let o = parse_opts(args, &[], &[])?;
     let name = o
         .positional
         .first()
@@ -586,7 +598,7 @@ fn cmd_aar() -> R<i32> {
 }
 
 fn cmd_handoff(args: &[String]) -> R<i32> {
-    let o = parse_opts(args, &[]);
+    let o = parse_opts(args, &[], &["check"])?;
     let root = std::env::current_dir()?;
     if o.has("check") {
         let c = crate::handoff::check(&root);

@@ -700,12 +700,15 @@ fn the_cli_refuses_bad_input() {
     let home = Home::new("bad-input");
     home.ok(&["init"]);
 
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 8] = [
         (&["note"], "note needs text"),
         (&["recall"], "recall needs a pattern"),
         (&["ask"], "ask needs text"),
         (&["poll"], "poll needs"),
         (&["not-a-command"], "unknown command"),
+        (&["note", "hello", "--bogus"], "unknown option"),
+        (&["note", "hello", "--scope"], "needs a value"),
+        (&["doctor", "--strict=false"], "unknown option"),
     ];
     for (args, expected) in cases {
         let out = home.run(args);
