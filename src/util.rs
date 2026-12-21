@@ -51,12 +51,31 @@ fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
 /// Parse `YYYY-MM-DDTHH:MM:SSZ` (or with a `+00:00` tail) back to seconds.
 pub fn parse_iso(text: &str) -> Option<i64> {
     let b = text.as_bytes();
-    if b.len() < 19 {
+    let valid_len = (b.len() == 20 && b[19] == b'Z') || (b.len() == 25 && &b[19..] == b"+00:00");
+    if !valid_len || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':'
+    {
         return None;
     }
-    let num = |a: usize, z: usize| -> Option<i64> { text.get(a..z)?.parse::<i64>().ok() };
+    let num = |a: usize, z: usize| -> Option<i64> {
+        let s = text.get(a..z)?;
+        if !s.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<i64>().ok()
+    };
     let (y, m, d) = (num(0, 4)?, num(5, 7)? as u32, num(8, 10)? as u32);
     let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if y < 0 || d == 0 || d > days || hh >= 24 || mm >= 60 || ss >= 60 {
+        return None;
+    }
     Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
@@ -71,7 +90,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 pub fn age_secs(stamp: &str) -> i64 {
-    parse_iso(stamp).map(|t| unix_now() - t).unwrap_or(0)
+    parse_iso(stamp).map(|t| unix_now() - t).unwrap_or(i64::MAX)
 }
 
 /// Is this process alive?  Used to tell a dead host from a live one.
@@ -219,6 +238,28 @@ mod tests {
         let t = 1_700_000_000;
         assert_eq!(parse_iso(&iso(t)), Some(t));
         assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(parse_iso("1970-01-01T00:00:00+00:00"), Some(0));
+    }
+
+    #[test]
+    fn malformed_age_is_not_zero() {
+        assert_eq!(age_secs("not a date"), i64::MAX);
+    }
+
+    #[test]
+    fn malformed_iso_is_none() {
+        for bad in [
+            "2026-13-01T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01 00:00:00Z",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00.000Z",
+        ] {
+            assert_eq!(parse_iso(bad), None, "{} must not parse", bad);
+        }
     }
 
     #[test]
