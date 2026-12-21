@@ -261,9 +261,30 @@ pub fn ensure_token() -> R<String> {
         std::fs::create_dir_all(dir)?;
         store::restrict(dir);
     }
-    std::fs::write(&path, &token)?;
-    store::restrict(&path);
-    Ok(token)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut f) => {
+            f.write_all(token.as_bytes())?;
+            f.flush()?;
+            store::restrict(&path);
+            Ok(token)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another process won the race: use the token it wrote.
+            std::fs::read_to_string(&path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| crate::Error::Msg("token file exists but is unreadable".into()))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn random_token() -> R<String> {
@@ -321,14 +342,44 @@ fn cross_site(req: &Request) -> bool {
     }
     if let Some(origin) = req.header("origin") {
         let o = origin.trim().to_lowercase();
-        let local = o.starts_with("http://127.0.0.1")
-            || o.starts_with("http://localhost")
-            || o.starts_with("http://[::1]");
-        if !local {
+        if !local_origin(&o) {
             return true;
         }
     }
     false
+}
+
+fn local_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.contains(['/', '?', '#']) {
+        return false;
+    }
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        let Some((h, tail)) = inner.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (h, port)
+    } else if let Some((h, p)) = rest.split_once(':') {
+        (h, Some(p))
+    } else {
+        (rest, None)
+    };
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+    }
 }
 
 /// A thread key is a routing label, not an identity: keep it boring.
@@ -407,22 +458,27 @@ pub fn handle(
             }
         }
         ("GET", "/tickets") => {
-            let tickets: Vec<serde_json::Value> = kernel::open_tickets(conn)
-                .unwrap_or_default()
-                .iter()
-                .map(|t| {
-                    json!({
-                        "id": t.id,
-                        "title": t.title,
-                        "state": t.state,
-                        "stage": t.stage,
-                        "scope": t.scope,
-                        "dir": t.dir,
-                        "created_at": t.created_at
+            let listing = kernel::open_tickets(conn).map(|tickets| {
+                let tickets: Vec<serde_json::Value> = tickets
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "id": t.id,
+                            "title": t.title,
+                            "state": t.state,
+                            "stage": t.stage,
+                            "scope": t.scope,
+                            "dir": t.dir,
+                            "created_at": t.created_at
+                        })
                     })
-                })
-                .collect();
-            (200, json!({"ok": true, "tickets": tickets}))
+                    .collect();
+                json!({"ok": true, "tickets": tickets})
+            });
+            match listing {
+                Ok(body) => (200, body),
+                Err(e) => (500, json!({"ok": false, "error": e.to_string()})),
+            }
         }
         ("GET", "/memory") => {
             let scope = param(req, "scope").unwrap_or_else(config::default_project);
@@ -754,6 +810,51 @@ mod tests {
                 ("content-type", "application/json"),
                 ("origin", "https://evil.example"),
             ],
+        );
+        let (status, _) = handle(&mut conn, &req, Some("secret"));
+        assert_eq!(status, 403);
+    }
+
+    #[test]
+    fn tickets_refuse_to_answer_a_broken_store() {
+        let mut conn = mem();
+        conn.execute("DROP TABLE ticket", []).unwrap();
+        let req = authed("GET", "/tickets", "", &[]);
+        let (status, body) = handle(&mut conn, &req, Some("secret"));
+        assert_eq!(status, 500);
+        assert_eq!(body["ok"], false);
+    }
+
+    #[test]
+    fn local_origin_is_an_exact_local_authority() {
+        for good in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:80",
+        ] {
+            assert!(local_origin(good), "{} must be local", good);
+        }
+        for bad in [
+            "http://127.0.0.1.evil.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://127.0.0.1:8787/path",
+            "https://127.0.0.1",
+            "http://[::1].evil.com",
+        ] {
+            assert!(!local_origin(bad), "{} must not be local", bad);
+        }
+    }
+
+    #[test]
+    fn a_cross_site_origin_with_a_local_prefix_is_refused() {
+        let mut conn = mem();
+        let req = authed(
+            "GET",
+            "/status",
+            "",
+            &[("origin", "http://127.0.0.1.evil.example")],
         );
         let (status, _) = handle(&mut conn, &req, Some("secret"));
         assert_eq!(status, 403);
