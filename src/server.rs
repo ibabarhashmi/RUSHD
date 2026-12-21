@@ -61,34 +61,60 @@ impl Request {
     }
 }
 
+fn read_line_limited(
+    reader: &mut impl BufRead,
+    max: usize,
+    too_large: &str,
+) -> Result<Option<String>, Reject> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| Reject::new(400, format!("read failed: {}", e)))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+            if buf.len() + pos + 1 > max {
+                return Err(Reject::new(431, too_large));
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if buf.len() + available.len() > max {
+            return Err(Reject::new(431, too_large));
+        }
+        let n = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    let s = String::from_utf8(buf).map_err(|_| Reject::new(400, "request line is not UTF-8"))?;
+    Ok(Some(s))
+}
+
 fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Reject> {
     let mut reader = BufReader::new(
         stream
             .try_clone()
             .map_err(|e| Reject::new(400, format!("read failed: {}", e)))?,
     );
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| Reject::new(400, format!("read failed: {}", e)))?;
-    if n == 0 {
-        return Ok(None);
-    }
+    let line = match read_line_limited(&mut reader, MAX_HEADER_BYTES, "request line too large")? {
+        Some(l) => l,
+        None => return Ok(None),
+    };
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut length = 0usize;
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut header_bytes = 0usize;
-    loop {
-        let mut header = String::new();
-        let n = reader
-            .read_line(&mut header)
-            .map_err(|e| Reject::new(400, format!("read failed: {}", e)))?;
-        if n == 0 {
-            break;
-        }
-        header_bytes += n;
+    while let Some(header) = read_line_limited(&mut reader, MAX_HEADER_BYTES, "headers too large")?
+    {
+        header_bytes += header.len();
         if header_bytes > MAX_HEADER_BYTES {
             return Err(Reject::new(431, "headers too large"));
         }
@@ -615,6 +641,27 @@ mod tests {
         let mut headers: Vec<(&str, &str)> = vec![(TOKEN_HEADER, "secret")];
         headers.extend_from_slice(extra);
         request(method, path, body, &headers)
+    }
+
+    #[test]
+    fn a_long_request_line_is_refused_without_waiting_for_its_end() {
+        use std::io::Write;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(600)))
+                .unwrap();
+            read_request(&mut stream)
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&vec![b'a'; MAX_HEADER_BYTES + 1]).unwrap();
+        let result = server.join().unwrap();
+        match result {
+            Err(reject) => assert_eq!(reject.status, 431, "{}", reject.message),
+            Ok(_) => panic!("a request line over the cap was accepted"),
+        }
     }
 
     #[test]
