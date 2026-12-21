@@ -234,8 +234,7 @@ fn cmd_nap(args: &[String]) -> R<i32> {
     let o = parse_opts(args, &["scope"], &[])?;
     let scope = o.scope();
     let mut conn = open()?;
-    let batch = Settings::load(&conn).nap_batch;
-    let done = loops::compress(&mut conn, &scope, batch)?;
+    let done = loops::compress(&mut conn, &scope, 64)?;
     println!("compressed {} block(s) in {}", done, scope);
     Ok(0)
 }
