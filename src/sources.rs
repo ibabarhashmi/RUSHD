@@ -133,16 +133,33 @@ pub fn poll_file(conn: &mut Connection, path: &str, thread: &str) -> R<Vec<kerne
 pub fn poll_http(conn: &mut Connection, url: &str, thread: &str) -> R<Vec<kernel::Received>> {
     let settings = crate::config::Settings::load(conn);
     crate::egress::check(url, &settings)?;
-    let out = std::process::Command::new("curl")
+    let mut cmd = std::process::Command::new("curl");
+    for p in crate::config::PROVIDERS {
+        cmd.env_remove(p.key_env);
+    }
+    for name in [
+        "RUSHD_TOKEN",
+        "RUSHD_BRAIN_CMD",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ] {
+        cmd.env_remove(name);
+    }
+    let out = cmd
         .args([
             "-sS",
-            "-L",
             "--proto",
             "=http,https",
             "--proto-redir",
             "=http,https",
             "--max-redirs",
-            "3",
+            "0",
             "--max-filesize",
             "5242880",
             "--connect-timeout",
@@ -336,6 +353,103 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let got = poll_file(&mut conn, path.to_str().unwrap(), "file:t").unwrap();
         assert!(got.is_empty(), "a missing file yields no work");
+    }
+
+    fn serve_once(
+        response: String,
+    ) -> (
+        u16,
+        std::sync::mpsc::Receiver<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::time::{Duration, Instant};
+        const LIFETIME: Duration = Duration::from_secs(2);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let deadline = Instant::now() + LIFETIME;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = tx.send(());
+                        return;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        (port, rx, handle)
+    }
+
+    #[test]
+    fn poll_http_does_not_follow_a_redirect_to_a_blocked_host() {
+        let mut conn = mem();
+        crate::config::Settings::save(&conn, "EGRESS_ALLOW", json!(["127.0.0.1"])).unwrap();
+        let (_target_port, target_rx, target_thread) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nSECRET\n".to_string());
+        let (redirect_port, _redirect_rx, redirect_thread) = serve_once(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/secret\r\nContent-Length: 0\r\n\r\n",
+            _target_port
+        ));
+        let result = poll_http(
+            &mut conn,
+            &format!("http://127.0.0.1:{}/start", redirect_port),
+            "http:t",
+        );
+        let reached = target_rx.try_recv().is_ok();
+        let _ = redirect_thread.join();
+        let _ = target_thread.join();
+        assert!(!reached, "poll_http followed a redirect to a blocked host");
+        if let Ok(items) = result {
+            assert!(items.is_empty(), "a redirect must not ingest work");
+        }
+    }
+
+    #[test]
+    fn poll_http_ignores_the_proxy_environment() {
+        let _lock = crate::evals::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut conn = mem();
+        crate::config::Settings::save(&conn, "EGRESS_ALLOW", json!(["blocked.example"])).unwrap();
+        let body = "{\"text\":\"via-proxy\"}\n";
+        let (catcher_port, catcher_rx, catcher_thread) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ));
+        let names = ["HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"];
+        let prev: Vec<_> = names.iter().map(|n| (*n, std::env::var(n).ok())).collect();
+        for n in ["NO_PROXY", "no_proxy"] {
+            std::env::remove_var(n);
+        }
+        std::env::set_var("http_proxy", format!("http://127.0.0.1:{}", catcher_port));
+        let result = poll_http(&mut conn, "http://blocked.example/feed", "http:t");
+        for (n, v) in &prev {
+            match v {
+                Some(v) => std::env::set_var(n, v),
+                None => std::env::remove_var(n),
+            }
+        }
+        let catched = catcher_rx.try_recv().is_ok();
+        let _ = catcher_thread.join();
+        assert!(
+            !catched,
+            "poll_http sent the request through HTTP_PROXY instead of direct"
+        );
+        assert!(
+            result.is_err(),
+            "without the proxy the unresolvable host must fail"
+        );
     }
 
     #[test]
