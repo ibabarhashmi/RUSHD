@@ -267,10 +267,14 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
             // the mark cannot deliver the same reply twice.
             if !outbox_has(&path, id)? {
                 use std::io::Write;
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&path)?;
                 crate::store::restrict(&path);
                 f.write_all(line.as_bytes())?;
                 f.flush()?;
@@ -305,7 +309,7 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
         }
         "compress" => {
             let scope = e.payload["scope"].as_str().unwrap_or("global").to_string();
-            compress(conn, &scope, 4)?;
+            compress(conn, &scope, Settings::load(conn).nap_batch)?;
         }
         "watch" => {
             // Runtime watch: the light checks only.  The startup repairs
@@ -322,6 +326,7 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
 /// keeps the tree complete so `wake` never blocks.
 pub fn compress(conn: &mut Connection, scope: &str, max: usize) -> R<usize> {
     let spec = config::brain_spec(conn);
+    let entry_chars = Settings::load(conn).entry_chars;
     let b = brain::from_spec(&spec)?;
     let real = b.name() != "mock";
     let mut done = 0;
@@ -343,11 +348,7 @@ pub fn compress(conn: &mut Connection, scope: &str, max: usize) -> R<usize> {
         } else {
             fallback_summary(&prompt)
         };
-        let line: String = line
-            .trim()
-            .chars()
-            .take(memory::max_entry_chars())
-            .collect();
+        let line = memory::fit_entry(line.trim(), entry_chars);
         if line.is_empty() {
             break;
         }
@@ -437,20 +438,29 @@ pub fn drain(conn: &mut Connection, max: usize, inline_launch: bool) -> R<usize>
 }
 
 fn is_transient(err: &crate::Error) -> bool {
-    let s = err.to_string().to_lowercase();
-    s.contains("brain error")
-        || s.contains("not runnable")
-        || s.contains("timed out")
-        || s.contains("connection")
-        || s.contains("429")
-        || s.contains("500")
-        || s.contains("503")
-        // A locked database is contention, not a broken effect: it must be
-        // retried, not written off.
-        || s.contains("database is locked")
-        || s.contains("database table is locked")
-        || s.contains("sqlite_busy")
-        || s.contains("busy")
+    match err {
+        crate::Error::Db(e) => matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ),
+        crate::Error::Io(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        _ => {
+            let s = err.to_string().to_lowercase();
+            // The provider adapter has already retried its 429/5xx answers.
+            // Only those answers, and a dropped status, ask for another pass;
+            // a missing binary or a bad configuration is permanent.
+            s.starts_with("brain http: the provider answered 429")
+                || s.starts_with("brain http: the provider answered 5")
+                || s.starts_with("brain http: the provider sent no status")
+        }
+    }
 }
 
 /// How many bytes one reply line may carry.
@@ -799,6 +809,22 @@ mod tests {
             rusqlite::params![crate::util::iso(crate::util::unix_now() - 2_000)],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn transient_errors_are_classified_narrowly() {
+        assert!(is_transient(&crate::Error::Msg(
+            "brain http: the provider answered 503: busy".into()
+        )));
+        assert!(is_transient(&crate::Error::Msg(
+            "brain http: the provider answered 429: wait".into()
+        )));
+        assert!(!is_transient(&crate::Error::Msg(
+            "brain `missing` not runnable: no such file".into()
+        )));
+        assert!(!is_transient(&crate::Error::Msg(
+            "file has 500 bytes and a bad connection string".into()
+        )));
     }
 
     #[test]
