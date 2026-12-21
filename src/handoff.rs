@@ -65,18 +65,22 @@ fn mtime(path: &Path) -> Option<i64> {
 
 /// Files whose change invalidates a handoff.
 fn tracked_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for dir in ["src", "docs", "scripts"] {
-        let path = root.join(dir);
-        let Ok(entries) = std::fs::read_dir(&path) else {
-            continue;
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
         };
         for e in entries.flatten() {
             let p = e.path();
-            if p.is_file() {
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.is_file() {
                 out.push(p);
             }
         }
+    }
+    let mut out = Vec::new();
+    for dir in ["src", "docs", "scripts", "tests"] {
+        walk(&root.join(dir), &mut out);
     }
     for name in [
         "Cargo.toml",
@@ -346,9 +350,8 @@ pub fn write(root: &Path) -> R<(String, PathBuf)> {
     let facts = gather(root);
     let text = render(&facts);
     let path = root.join(HANDOFF);
-    std::fs::write(&path, &text)?;
     // The handoff names tickets, files and decisions: owner-only.
-    crate::store::restrict(&path);
+    crate::store::write_private(&path, text.as_bytes())?;
     Ok((text, path))
 }
 
@@ -434,6 +437,18 @@ mod tests {
         // A newer source file invalidates the handoff.
         std::thread::sleep(std::time::Duration::from_secs(1));
         std::fs::write(p.join("src/new.rs"), "fn main() {}").unwrap();
+        let c = check(&p);
+        assert!(!c.ok, "{:?}", c.reasons);
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_nested_source_file_invalidates_the_handoff() {
+        let p = tmp();
+        write(&p).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::fs::create_dir_all(p.join("tests/deep")).unwrap();
+        std::fs::write(p.join("tests/deep/new.rs"), "fn main() {}").unwrap();
         let c = check(&p);
         assert!(!c.ok, "{:?}", c.reasons);
         let _ = std::fs::remove_dir_all(&p);
