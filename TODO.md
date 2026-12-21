@@ -27,13 +27,6 @@ features. A capability is only "done" when `make check` proves it.
 - [ ] Read the handoff after every compaction: `./scripts/context.sh`, then `HANDOFF.md`
 - [ ] Windows support: the crate uses Unix process groups and Unix permission bits
 - [ ] `memory::pending` scans expected slots with `Vec::contains`; use a set so a large log stays linear
-- [ ] `kernel.rs` reads three kv rows leniently: a malformed or unreadable `stopped.*` row counts as
-  "not stopped", a malformed or unreadable `thread_scope.*` row falls back to the default scope,
-  and a malformed or unreadable `settings.POLICY_ALLOW` stops nobody (fails closed).
-  Both fail open. `config.rs` reads the `brain` spec leniently too: a malformed spec falls back to
-  the default brain, which is a different provider.
-  `tests/measurement_integrity.rs` pins the set and the key each read may touch, so it cannot grow;
-  fix the fail-open pair when the scope is right.
 
 ## Known limits (accepted, not defects to fix now)
 

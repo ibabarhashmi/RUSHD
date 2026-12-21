@@ -97,10 +97,14 @@ pub fn ensure_thread(conn: &Connection, key: &str, source: &str, title: Option<&
     Ok(())
 }
 
-pub fn thread_scope(conn: &Connection, key: &str) -> String {
-    store::kv_get(conn, &format!("thread_scope.{}", key))
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(config::default_project)
+pub fn thread_scope(conn: &Connection, key: &str) -> R<String> {
+    match store::kv_get_strict(conn, &format!("thread_scope.{}", key))? {
+        None => Ok(config::default_project()),
+        Some(v) => v
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| crate::Error::Msg(format!("thread_scope.{}: expected a string", key))),
+    }
 }
 
 /// A model may name a project scope, but the scope reaches the worker's
@@ -253,7 +257,7 @@ pub fn receive(
             eval_id = Some(eid);
         } else {
             // Explicit request: deterministic accept, no model in the loop.
-            let scope = thread_scope(&tx, thread);
+            let scope = thread_scope(&tx, thread)?;
             let title = derive_title(text);
             let d = accept_in(&tx, &id, &title, &scope, &g.reason, &g.strength)?;
             decision = Some(d);
@@ -308,7 +312,12 @@ fn may_stop(conn: &Connection, source: &str, actor: &str) -> R<bool> {
 }
 
 fn stopped_by_person(conn: &Connection, ticket: &str) -> R<bool> {
-    Ok(store::kv_get(conn, &format!("stopped.{}", ticket)).is_some())
+    match store::kv_get_strict(conn, &format!("stopped.{}", ticket))? {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| crate::Error::Msg(format!("stopped.{}: expected a boolean", ticket))),
+    }
 }
 
 pub fn is_stop(text: &str) -> bool {
@@ -526,7 +535,7 @@ pub fn decide(
     let first = trigger_ids.first().cloned().unwrap_or_default();
     let scope = match scope {
         Some(s) if valid_model_scope(s) => s.to_string(),
-        _ => thread_scope(conn, &thread),
+        _ => thread_scope(conn, &thread)?,
     };
 
     let tx = conn.transaction()?;
@@ -1673,6 +1682,35 @@ mod tests {
     }
 
     #[test]
+    fn a_corrupt_stop_row_fails_loudly() {
+        let conn = mem();
+        conn.execute("INSERT INTO kv(k,v) VALUES('stopped.tkt_1','{bad')", [])
+            .unwrap();
+        assert!(stopped_by_person(&conn, "tkt_1").is_err());
+        conn.execute("UPDATE kv SET v='\"yes\"' WHERE k='stopped.tkt_1'", [])
+            .unwrap();
+        assert!(stopped_by_person(&conn, "tkt_1").is_err());
+        assert!(!stopped_by_person(&conn, "tkt_2").unwrap());
+        conn.execute("UPDATE kv SET v='true' WHERE k='stopped.tkt_1'", [])
+            .unwrap();
+        assert!(stopped_by_person(&conn, "tkt_1").unwrap());
+    }
+
+    #[test]
+    fn a_corrupt_thread_scope_fails_loudly() {
+        let conn = mem();
+        conn.execute("INSERT INTO kv(k,v) VALUES('thread_scope.x','{bad')", [])
+            .unwrap();
+        assert!(thread_scope(&conn, "x").is_err());
+        conn.execute("UPDATE kv SET v='42' WHERE k='thread_scope.x'", [])
+            .unwrap();
+        assert!(thread_scope(&conn, "x").is_err());
+        conn.execute("DELETE FROM kv WHERE k='thread_scope.x'", [])
+            .unwrap();
+        assert_eq!(thread_scope(&conn, "x").unwrap(), config::default_project());
+    }
+
+    #[test]
     fn a_model_scope_cannot_inject_lines_into_the_worker_prompt() {
         let mut conn = mem();
         let r = receive(
@@ -1694,7 +1732,7 @@ mod tests {
         let scope = ticket(&conn, &t).unwrap().scope;
         assert_eq!(
             scope,
-            thread_scope(&conn, "http:chat"),
+            thread_scope(&conn, "http:chat").unwrap(),
             "an invalid model scope must fall back to the thread scope"
         );
         let system = crate::prompts::worker_system(&conn, &t).unwrap();

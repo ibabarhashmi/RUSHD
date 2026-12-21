@@ -621,10 +621,14 @@ pub fn parse_brain(spec: &str) -> Result<(String, String, String), String> {
     }
 }
 
-pub fn brain_spec(conn: &rusqlite::Connection) -> String {
-    crate::store::kv_get(conn, "brain")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(default_brain)
+pub fn brain_spec(conn: &rusqlite::Connection) -> crate::Res<String> {
+    match crate::store::kv_get_strict(conn, "brain")? {
+        None => Ok(default_brain()),
+        Some(v) => v
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| crate::Error::Msg("brain: expected a string".into())),
+    }
 }
 
 pub fn set_brain(conn: &rusqlite::Connection, spec: &str) -> crate::Res<()> {
@@ -635,6 +639,20 @@ pub fn set_brain(conn: &rusqlite::Connection, spec: &str) -> crate::Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_corrupt_brain_spec_fails_loudly() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
+        conn.execute("INSERT INTO kv(k,v) VALUES('brain','{bad')", [])
+            .unwrap();
+        assert!(brain_spec(&conn).is_err());
+        conn.execute("UPDATE kv SET v='42' WHERE k='brain'", [])
+            .unwrap();
+        assert!(brain_spec(&conn).is_err());
+        conn.execute("DELETE FROM kv WHERE k='brain'", []).unwrap();
+        assert_eq!(brain_spec(&conn).unwrap(), default_brain());
+    }
 
     #[test]
     fn parses_specs() {

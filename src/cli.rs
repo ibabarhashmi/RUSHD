@@ -166,7 +166,7 @@ fn cmd_init() -> R<i32> {
     // The work root holds what the worker writes: owner-only, like the store.
     store::restrict(&work);
     let conn = open()?;
-    let brain = config::brain_spec(&conn);
+    let brain = config::brain_spec(&conn)?;
     println!("rushd home: {}", home.display());
     println!("store:      {}", config::db_path().display());
     println!("work:       {}", config::work_root().display());
@@ -254,7 +254,7 @@ fn cmd_config(args: &[String]) -> R<i32> {
     let conn = open()?;
     if o.positional.is_empty() {
         let s = Settings::load(&conn);
-        println!("brain:        {}", config::brain_spec(&conn));
+        println!("brain:        {}", config::brain_spec(&conn)?);
         println!("wake_lines:   {}", s.wake_lines);
         println!("entry_chars:  {}", s.entry_chars);
         println!("part_chars:   {}", s.part_chars);
@@ -297,7 +297,7 @@ fn cmd_brain(args: &[String]) -> R<i32> {
         return Ok(0);
     }
     if o.positional.first().map(|s| s.as_str()) == Some("test") {
-        let spec = config::brain_spec(&conn);
+        let spec = config::brain_spec(&conn)?;
         let b = crate::brain::from_spec(&spec)?;
         let step = b.step(
             "Answer with one JSON object: \
@@ -310,7 +310,7 @@ fn cmd_brain(args: &[String]) -> R<i32> {
         println!("args:  {}", step.args);
         return Ok(0);
     }
-    println!("{}", config::brain_spec(&conn));
+    println!("{}", config::brain_spec(&conn)?);
     Ok(0)
 }
 
@@ -465,7 +465,7 @@ fn cmd_status() -> R<i32> {
     let count = |sql: &str| -> R<i64> { store::count(&conn, sql) };
     let (due, running, failed) = crate::effects::counts(&conn)?;
     println!("home:      {}", config::home().display());
-    println!("brain:     {}", config::brain_spec(&conn));
+    println!("brain:     {}", config::brain_spec(&conn)?);
     println!("triggers:  {}", count("SELECT COUNT(*) FROM trigger")?);
     println!(
         "tickets:   {} open / {} ended",

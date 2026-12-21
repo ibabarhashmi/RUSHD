@@ -196,13 +196,13 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
                 return Ok(());
             }
             if inline_launch {
-                let spec = config::brain_spec(conn);
+                let spec = config::brain_spec(conn)?;
                 run_worker(conn, &ticket, &assignment, &spec)?;
             } else {
                 // Mark it running before the thread starts, so the watchdog and
                 // the slot count see it.
                 kernel::start_assignment(conn, &assignment)?;
-                let spec = config::brain_spec(conn);
+                let spec = config::brain_spec(conn)?;
                 let ticket2 = ticket.clone();
                 let assignment2 = assignment.clone();
                 std::thread::spawn(move || match store::open_default() {
@@ -286,7 +286,7 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
             if eval.is_empty() {
                 return Ok(());
             }
-            let spec = config::brain_spec(conn);
+            let spec = config::brain_spec(conn)?;
             let b = brain::from_spec(&spec)?;
             let prompt = prompts::assessment_prompt(conn, eval)?;
             let step = b.step(
@@ -325,7 +325,7 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
 /// kernel only asks and stores.  Without a real brain, a deterministic fallback
 /// keeps the tree complete so `wake` never blocks.
 pub fn compress(conn: &mut Connection, scope: &str, max: usize) -> R<usize> {
-    let spec = config::brain_spec(conn);
+    let spec = config::brain_spec(conn)?;
     let entry_chars = Settings::load(conn).entry_chars;
     let b = brain::from_spec(&spec)?;
     let real = b.name() != "mock";
