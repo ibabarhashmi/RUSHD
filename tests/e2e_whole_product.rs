@@ -1290,10 +1290,18 @@ fn the_doctor_stays_green_after_real_work() {
 
 #[test]
 #[ignore = "needs a real brain; run with --ignored"]
-fn retention_expires_real_messages() {
+fn retention_rejects_zero_and_keeps_recent_messages() {
     let started = Instant::now();
     let home = real_home("whole-20");
-    home.bounded_ok(&["config", "RETENTION_DAYS", "0"], LOCAL_DEADLINE);
+    let refused = home.bounded(&["config", "RETENTION_DAYS", "0"], LOCAL_DEADLINE);
+    assert_ne!(
+        refused.code,
+        Some(0),
+        "zero retention days would erase the working state:\n{}{}",
+        refused.stdout,
+        refused.stderr
+    );
+    home.bounded_ok(&["config", "RETENTION_DAYS", "1"], LOCAL_DEADLINE);
     home.bounded_ok(
         &[
             "ask",
@@ -1307,26 +1315,15 @@ fn retention_expires_real_messages() {
         "the worker must leave a transcript"
     );
 
-    // Retention deletes what is strictly older than the cutoff, and the
-    // timestamps have one-second precision: wait past the next second
-    // boundary, so the transcript is strictly older than the cutoff the next
-    // pass computes.  The clock is read from the wall, not from the store:
-    // this layer may read the transcript and the heartbeat, and nothing else.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    std::thread::sleep(std::time::Duration::from_millis(
-        1000 - now.subsec_millis() as u64 + 100,
-    ));
-
-    // The daemon's first pass runs the retention.
+    // The daemon runs retention on its pass; a one-day window must keep the
+    // fresh transcript.
     let door = Door::open(&home);
-    let expired = wait_until(std::time::Duration::from_secs(60), || {
-        home.count("SELECT COUNT(*) FROM message") == 0
+    let elapsed = wait_until(std::time::Duration::from_secs(60), || {
+        home.count("SELECT COUNT(*) FROM message") > 0
     });
     assert!(
-        expired,
-        "retention must drop the transcript:\n{}",
+        elapsed,
+        "the fresh transcript must stay inside the window:\n{}",
         door.daemon.log()
     );
 
@@ -1340,7 +1337,7 @@ fn retention_expires_real_messages() {
     let doctor = home.bounded_ok(&["doctor", "--strict"], LOCAL_DEADLINE);
     assert!(doctor.contains("0 failed"), "doctor:\n{}", doctor);
     drop(door);
-    report_scenario(&home, "retention_expires_real_messages", started);
+    report_scenario(&home, "retention_rejects_zero_and_keeps_recent_messages", started);
 }
 
 #[test]

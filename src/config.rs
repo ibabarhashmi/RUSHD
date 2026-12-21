@@ -123,46 +123,48 @@ impl Settings {
     pub fn load(conn: &rusqlite::Connection) -> Settings {
         let mut s = Settings::default();
         let get = |k: &str| crate::store::kv_get(conn, &format!("settings.{}", k));
-        if let Some(v) = get("WAKE_LINES").and_then(|v| v.as_u64()) {
+        let pos = |k: &str| get(k).and_then(|v| v.as_u64()).filter(|v| *v > 0);
+        let pos_i = |k: &str| get(k).and_then(|v| v.as_i64()).filter(|v| *v > 0);
+        if let Some(v) = pos("WAKE_LINES") {
             s.wake_lines = v as usize;
         }
-        if let Some(v) = get("MAX_WORKERS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("MAX_WORKERS") {
             s.max_workers = v as usize;
         }
-        if let Some(v) = get("MAX_TURNS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("MAX_TURNS") {
             s.max_turns = v as usize;
         }
-        if let Some(v) = get("STUCK_SECS").and_then(|v| v.as_i64()) {
+        if let Some(v) = pos_i("STUCK_SECS") {
             s.stuck_secs = v;
         }
-        if let Some(v) = get("SHELL_TIMEOUT").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("SHELL_TIMEOUT") {
             s.shell_timeout = v;
         }
-        if let Some(v) = get("INLINE_CHARS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("INLINE_CHARS") {
             s.inline_chars = v as usize;
         }
-        if let Some(v) = get("SPILL_CHARS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("SPILL_CHARS") {
             s.spill_chars = v as usize;
         }
-        if let Some(v) = get("PASS_SECS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("PASS_SECS") {
             s.pass_secs = v;
         }
-        if let Some(v) = get("ENTRY_CHARS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("ENTRY_CHARS") {
             s.entry_chars = v as usize;
         }
-        if let Some(v) = get("PART_CHARS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("PART_CHARS") {
             s.part_chars = v as usize;
         }
-        if let Some(v) = get("PART_LINES").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("PART_LINES") {
             s.part_lines = v as usize;
         }
-        if let Some(v) = get("NAP_BATCH").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("NAP_BATCH") {
             s.nap_batch = v as usize;
         }
         if let Some(v) = get("MODE").and_then(|v| v.as_str().map(|s| s.to_string())) {
             s.mode = v;
         }
-        if let Some(v) = get("REPLY_WORDS").and_then(|v| v.as_u64()) {
+        if let Some(v) = pos("REPLY_WORDS") {
             s.reply_words = v as usize;
         }
         if let Some(v) = get("ALLOW_BASH").and_then(|v| v.as_bool()) {
@@ -174,7 +176,7 @@ impl Settings {
         if let Some(v) = get("POLICY_ALLOW").and_then(|v| serde_json::from_value(v).ok()) {
             s.policy_allow = v;
         }
-        if let Some(v) = get("RETENTION_DAYS").and_then(|v| v.as_i64()) {
+        if let Some(v) = pos_i("RETENTION_DAYS") {
             s.retention_days = v;
         }
         s
@@ -196,6 +198,16 @@ impl Settings {
         // operator would think a switch is on when it is off.
         if !kind.holds(&value) {
             return crate::die(format!("{} wants {}, got {}", key, kind.describe(), value));
+        }
+        if kind == Kind::Number {
+            let positive = value
+                .as_i64()
+                .map(|n| n > 0)
+                .or_else(|| value.as_u64().map(|n| n > 0))
+                .unwrap_or(false);
+            if !positive {
+                return crate::die(format!("{} wants a positive number, got {}", key, value));
+            }
         }
         crate::store::kv_set(conn, &format!("settings.{}", key), &value)
     }
@@ -962,6 +974,50 @@ mod tests {
         assert!(Settings::save(&conn, "ALLOW_BASH", serde_json::json!("true")).is_err());
         assert!(Settings::save(&conn, "WAKE_LINES", serde_json::json!("200")).is_err());
         assert!(Settings::save(&conn, "EGRESS_ALLOW", serde_json::json!("example.com")).is_err());
+    }
+
+    #[test]
+    fn numeric_settings_must_be_positive() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
+        for key in [
+            "WAKE_LINES",
+            "ENTRY_CHARS",
+            "PART_CHARS",
+            "PART_LINES",
+            "NAP_BATCH",
+            "MAX_WORKERS",
+            "MAX_TURNS",
+            "STUCK_SECS",
+            "SHELL_TIMEOUT",
+            "INLINE_CHARS",
+            "SPILL_CHARS",
+            "PASS_SECS",
+            "REPLY_WORDS",
+            "RETENTION_DAYS",
+        ] {
+            for bad in [serde_json::json!(0), serde_json::json!(-1)] {
+                assert!(
+                    Settings::save(&conn, key, bad.clone()).is_err(),
+                    "{} accepted {}",
+                    key,
+                    bad
+                );
+            }
+            assert!(
+                Settings::save(&conn, key, serde_json::json!(1)).is_ok(),
+                "{} refused 1",
+                key
+            );
+        }
+        // A hand-edited out-of-range row falls back to the default.
+        conn.execute("UPDATE kv SET v='0' WHERE k='settings.RETENTION_DAYS'", [])
+            .unwrap();
+        conn.execute("UPDATE kv SET v='-5' WHERE k='settings.STUCK_SECS'", [])
+            .unwrap();
+        let s = Settings::load(&conn);
+        assert_eq!(s.retention_days, Settings::default().retention_days);
+        assert_eq!(s.stuck_secs, Settings::default().stuck_secs);
     }
 
     #[test]
