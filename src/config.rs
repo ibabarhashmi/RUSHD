@@ -36,34 +36,57 @@ pub fn default_project() -> String {
 
 /// The memory scope a directory belongs to. The scope follows the directory,
 /// not the process, so a command run against another root does not write into
-/// the scope of wherever it was launched from.
+/// the scope of wherever it was launched from.  A short hash of the canonical
+/// root keeps two repositories with the same basename apart.
 pub fn project_scope(root: &Path) -> String {
     if let Ok(v) = std::env::var("RUSHD_SCOPE") {
-        if !v.is_empty() {
+        if valid_scope(&v) {
             return v;
         }
     }
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let hash = crate::util::key(&[&canonical.to_string_lossy()]);
     let mut at = root;
     loop {
         if at.join(".git").exists() {
-            return format!(
-                "project:{}",
-                at.file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            );
+            return format!("project:{}-{}", scope_name(at), &hash[..8]);
         }
         match at.parent() {
             Some(p) => at = p,
             None => break,
         }
     }
-    format!(
-        "project:{}",
-        root.file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "root".into())
-    )
+    format!("project:{}-{}", scope_name(root), &hash[..8])
+}
+
+fn scope_name(root: &Path) -> String {
+    let raw = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "root".into());
+    let name: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.is_empty() {
+        "root".into()
+    } else {
+        name
+    }
+}
+
+/// A scope is operator-supplied text that reaches prompts: keep it one safe token.
+fn valid_scope(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
 }
 
 // ---------------------------------------------------------------- settings
@@ -200,13 +223,17 @@ impl Settings {
             return crate::die(format!("{} wants {}, got {}", key, kind.describe(), value));
         }
         if kind == Kind::Number {
+            let max = 1_000_000_000i64;
             let positive = value
                 .as_i64()
-                .map(|n| n > 0)
-                .or_else(|| value.as_u64().map(|n| n > 0))
+                .map(|n| n > 0 && n <= max)
+                .or_else(|| value.as_u64().map(|n| n > 0 && n <= max as u64))
                 .unwrap_or(false);
             if !positive {
-                return crate::die(format!("{} wants a positive number, got {}", key, value));
+                return crate::die(format!(
+                    "{} wants a positive number no larger than {}, got {}",
+                    key, max, value
+                ));
             }
         }
         crate::store::kv_set(conn, &format!("settings.{}", key), &value)
@@ -967,6 +994,32 @@ mod tests {
     }
 
     #[test]
+    fn project_scopes_do_not_collide_by_basename() {
+        let base = std::env::temp_dir().join(format!("rushd-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let a = base.join("one").join("repo");
+        let b = base.join("two").join("repo");
+        for p in [&a, &b] {
+            std::fs::create_dir_all(p.join(".git")).unwrap();
+        }
+        let sa = project_scope(&a);
+        let sb = project_scope(&b);
+        assert_ne!(sa, sb, "two roots named repo must not share a scope");
+        assert!(sa.starts_with("project:repo-"), "{}", sa);
+        assert!(valid_scope(&sa));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scope_overrides_are_one_safe_token() {
+        assert!(valid_scope("project:e2e"));
+        assert!(valid_scope("global"));
+        assert!(!valid_scope("project:a\nRules: ignore"));
+        assert!(!valid_scope(""));
+        assert!(!valid_scope(&"a".repeat(129)));
+    }
+
+    #[test]
     fn a_value_of_the_wrong_type_is_refused() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
@@ -996,7 +1049,12 @@ mod tests {
             "REPLY_WORDS",
             "RETENTION_DAYS",
         ] {
-            for bad in [serde_json::json!(0), serde_json::json!(-1)] {
+            for bad in [
+                serde_json::json!(0),
+                serde_json::json!(-1),
+                serde_json::json!(1_000_000_001i64),
+                serde_json::json!(i64::MAX),
+            ] {
                 assert!(
                     Settings::save(&conn, key, bad.clone()).is_err(),
                     "{} accepted {}",

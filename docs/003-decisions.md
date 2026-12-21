@@ -38,7 +38,9 @@ replays; SQLite already is a log with indexes).
 **Decision.** Append-only `memory(scope, seq, day, text)`, aligned power-of-two
 `block(scope, lo, hi, text)` summaries, and a budgeted `cover(T, budget)` that
 tiles `[0,T)` exactly. Identity is per-scope `seq`. Scopes: `global`,
-`project:<name>`, `ticket:<id>`.
+`project:<name>-<root-hash>`, `ticket:<id>`. The root hash is a short key of
+the canonical repository path, so two checkouts with the same basename do not
+share memories.
 
 **Why.** The summary tree gives a bounded context that keeps the recent past
 verbatim and the distant past compressed. Scopes keep unrelated work apart
