@@ -38,16 +38,6 @@ fn is_internal(ip: &IpAddr) -> bool {
     }
 }
 
-/// Resolve a host without a resolver dependency: `std::net::ToSocketAddrs`
-/// uses the system resolver, which is fine for a personal kernel.
-fn resolves_to_internal(host: &str) -> bool {
-    use std::net::ToSocketAddrs;
-    match (host, 443u16).to_socket_addrs() {
-        Ok(addrs) => addrs.into_iter().any(|a| is_internal(&a.ip())),
-        Err(_) => false,
-    }
-}
-
 fn host_of(url: &str) -> crate::Res<String> {
     // The scheme is case-insensitive, as curl reads it.  Only the scheme is
     // lower-cased: the rest of the URL is data and keeps its case.
@@ -188,11 +178,17 @@ fn is_valid_host(host: &str) -> bool {
 
 /// Check a URL against the egress rules.
 pub fn check(url: &str, settings: &Settings) -> crate::Res<()> {
+    check_and_pin(url, settings).map(|_| ())
+}
+
+/// Check a URL and, for a hostname, return a curl `--resolve` pin so the
+/// address that passed the egress rule is the address curl connects to.
+pub fn check_and_pin(url: &str, settings: &Settings) -> crate::Res<Option<String>> {
     let host = host_of(url)?;
     if settings.egress_allow.iter().any(|allowed| {
         host == *allowed || (allowed.starts_with('.') && host.ends_with(allowed.as_str()))
     }) {
-        return Ok(());
+        return Ok(None);
     }
     if BLOCKED_HOSTS.contains(&host.as_str()) {
         return crate::die(format!("egress refused: {} is internal", host));
@@ -201,15 +197,61 @@ pub fn check(url: &str, settings: &Settings) -> crate::Res<()> {
         if is_internal(&ip) {
             return crate::die(format!("egress refused: {} is internal", host));
         }
-        return Ok(());
+        return Ok(None);
     }
-    if resolves_to_internal(&host) {
+    let port = port_of(url)?;
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<IpAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| crate::Error::Msg(format!("egress refused: cannot resolve {}: {}", host, e)))?
+        .map(|a| a.ip())
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(is_internal) {
         return crate::die(format!(
             "egress refused: {} resolves to an internal address",
             host
         ));
     }
-    Ok(())
+    // Prefer IPv4 when both families answer: a machine without IPv6 must not
+    // lose a host that has an A record.
+    let ip = addrs
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| addrs.first())
+        .expect("addrs is not empty");
+    let pin_addr = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{}]", v6),
+    };
+    Ok(Some(format!("{}:{}:{}", host, port, pin_addr)))
+}
+
+fn port_of(url: &str) -> crate::Res<u16> {
+    let lower = url.to_ascii_lowercase();
+    let (default, rest) = if lower.starts_with("http://") {
+        (80u16, &url["http://".len()..])
+    } else if lower.starts_with("https://") {
+        (443u16, &url["https://".len()..])
+    } else {
+        return crate::die("only http(s) URLs are allowed");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let port = if let Some(inner) = authority.strip_prefix('[') {
+        inner
+            .split_once(']')
+            .and_then(|(_, tail)| tail.strip_prefix(':'))
+            .unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p).unwrap_or("")
+    };
+    if port.is_empty() {
+        return Ok(default);
+    }
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p),
+        _ => crate::die(format!("URL has an invalid port: {}", port)),
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +387,25 @@ mod tests {
         assert!(err.contains("internal"), "wrong error: {}", err);
         // A public host still passes.
         assert!(check("HTTP://example.com/docs", &s).is_ok());
+    }
+
+    #[test]
+    fn a_public_hostname_is_pinned_to_the_address_it_resolved_to() {
+        let s = settings();
+        let pin = check_and_pin("https://example.com/docs", &s)
+            .unwrap()
+            .expect("a hostname must be pinned");
+        assert!(pin.starts_with("example.com:443:"), "{}", pin);
+        assert_eq!(check_and_pin("http://93.184.216.34/", &s).unwrap(), None);
+    }
+
+    #[test]
+    fn a_name_that_does_not_resolve_is_refused() {
+        let s = settings();
+        let err = check("https://does-not-exist.invalid/", &s)
+            .expect_err("a resolution failure must fail closed")
+            .to_string();
+        assert!(err.contains("egress refused"), "wrong error: {}", err);
     }
 
     #[test]

@@ -132,7 +132,7 @@ pub fn poll_file(conn: &mut Connection, path: &str, thread: &str) -> R<Vec<kerne
 /// Poll an HTTP endpoint that returns either JSON lines or a JSON array.
 pub fn poll_http(conn: &mut Connection, url: &str, thread: &str) -> R<Vec<kernel::Received>> {
     let settings = crate::config::Settings::load(conn);
-    crate::egress::check(url, &settings)?;
+    let pin = crate::egress::check_and_pin(url, &settings)?;
     let mut cmd = std::process::Command::new("curl");
     for p in crate::config::PROVIDERS {
         cmd.env_remove(p.key_env);
@@ -151,24 +151,25 @@ pub fn poll_http(conn: &mut Connection, url: &str, thread: &str) -> R<Vec<kernel
     ] {
         cmd.env_remove(name);
     }
-    let out = cmd
-        .args([
-            "-sS",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-redirs",
-            "0",
-            "--max-filesize",
-            "5242880",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "30",
-            url,
-        ])
-        .output()?;
+    cmd.args([
+        "-sS",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-redirs",
+        "0",
+        "--max-filesize",
+        "5242880",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "30",
+    ]);
+    if let Some(pin) = &pin {
+        cmd.args(["--resolve", pin]);
+    }
+    let out = cmd.arg(url).output()?;
     if !out.status.success() {
         return crate::die(format!(
             "poll {}: {}",
