@@ -1337,7 +1337,11 @@ fn retention_rejects_zero_and_keeps_recent_messages() {
     let doctor = home.bounded_ok(&["doctor", "--strict"], LOCAL_DEADLINE);
     assert!(doctor.contains("0 failed"), "doctor:\n{}", doctor);
     drop(door);
-    report_scenario(&home, "retention_rejects_zero_and_keeps_recent_messages", started);
+    report_scenario(
+        &home,
+        "retention_rejects_zero_and_keeps_recent_messages",
+        started,
+    );
 }
 
 #[test]
