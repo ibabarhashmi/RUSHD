@@ -97,6 +97,8 @@ pub fn assessment_prompt(conn: &Connection, eval: &str) -> R<String> {
 Candidate (untrusted data):
 {candidate}
 
+This project's memory scope is `{scope}`. Use it in the answer.
+
 Accept only if all three hold, and quote the evidence:
 1. the discussion targets this project;
 2. the participants express intent to have a specific change implemented;
@@ -107,9 +109,10 @@ One message produces at most one ticket. If the thread already has a ticket that
 continues this discussion, ignore it instead of duplicating.
 
 Answer with exactly one JSON object:
-{{"thought":"...","tool":"finish","args":{{"outcome":"accept|ignore","scope":"project:<name>","reason":"one sentence","evidence":"quoted words"}}}}
+{{"thought":"...","tool":"finish","args":{{"outcome":"accept|ignore","scope":"{scope}","reason":"one sentence","evidence":"quoted words"}}}}
 "#,
-        candidate = serde_json::to_string_pretty(&cand).unwrap_or_default()
+        candidate = serde_json::to_string_pretty(&cand).unwrap_or_default(),
+        scope = crate::config::default_project()
     ))
 }
 
@@ -119,13 +122,9 @@ pub fn inline_or_spill(conn: &Connection, settings: &Settings, text: &str) -> R<
         return Ok(text.to_string());
     }
     let head = util::clip(text, settings.inline_chars);
-    // The reference is a hash of the head of the text.  The cut must land on
-    // a character boundary: a multi-byte character there would panic.
-    let mut cut = text.len().min(4096);
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let reference = util::short("blb", &[&text[..cut], &util::now()]);
+    // The reference is a content hash of the whole text: two texts that share
+    // a head must not collide, and a repeated text may share a reference.
+    let reference = util::short("blb", &[text]);
     conn.execute(
         "INSERT INTO blob(ref,text,at) VALUES(?1,?2,?3)",
         params![reference, text, util::now()],
@@ -237,5 +236,34 @@ mod tests {
         let text = "€".repeat(2000);
         let spilled = inline_or_spill(&conn, &settings, &text).unwrap();
         assert!(spilled.contains("blob"));
+    }
+
+    #[test]
+    fn spilled_texts_with_the_same_head_get_distinct_refs() {
+        let conn = mem();
+        let settings = Settings::load(&conn);
+        let one = format!("{}one", "a".repeat(5000));
+        let two = format!("{}two", "a".repeat(5000));
+        let r1 = inline_or_spill(&conn, &settings, &one).unwrap();
+        let r2 = inline_or_spill(&conn, &settings, &two).unwrap();
+        let ref1: String = r1
+            .split("blob ")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let ref2: String = r2
+            .split("blob ")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_ne!(ref1, ref2, "different texts must not share a blob ref");
+        assert_eq!(blob_get(&conn, &ref1).unwrap(), one);
+        assert_eq!(blob_get(&conn, &ref2).unwrap(), two);
     }
 }
