@@ -973,7 +973,8 @@ pub fn mark_reply_sent(conn: &Connection, id: &str) -> R<()> {
 /// Structural memory: the kernel writes what the model would otherwise have to
 /// remember to write.
 pub fn note(conn: &Connection, scope: &str, text: &str) -> R<()> {
-    let text: String = text.chars().take(270).collect();
+    let limit = crate::config::Settings::load(conn).entry_chars;
+    let text = crate::memory::fit_entry(text.trim(), limit);
     if text.trim().is_empty() {
         return Ok(());
     }

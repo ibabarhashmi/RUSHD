@@ -341,20 +341,12 @@ impl LessonState {
     }
 }
 
-/// One line, at most `memory::max_entry_chars()` bytes, cut on a char boundary.
+/// One line, at most `limit` bytes, cut on a char boundary.
 /// `chars().take(n)` is not a byte limit: a lesson with any multibyte text would
 /// abort inside `memory::check` after the counter had already advanced.
-fn memory_line(text: &str) -> String {
+fn memory_line(text: &str, limit: usize) -> String {
     let line = util::one_line(text);
-    let limit = memory::max_entry_chars();
-    if line.len() <= limit {
-        return line;
-    }
-    let mut end = limit.saturating_sub(3); // room for the ellipsis
-    while end > 0 && !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &line[..end])
+    crate::memory::fit_entry(&line, limit)
 }
 
 fn stored_lessons(conn: &Connection, scope: &str) -> R<Vec<(String, LessonState)>> {
@@ -441,7 +433,8 @@ fn record_in(conn: &Connection, scope: &str, lessons: &[Lesson]) -> R<Vec<Record
             }
         };
         if first {
-            let line = memory_line(&format!("[{}] {}", lesson.code, lesson.text));
+            let limit = crate::config::Settings::load(conn).entry_chars;
+            let line = memory_line(&format!("[{}] {}", lesson.code, lesson.text), limit);
             memory::append(conn, scope, &day, &line)?;
         }
         counted.push((key.as_str(), count, first));
@@ -620,10 +613,14 @@ fn write_at_scope(conn: &Connection, root: &Path, scope: &str) -> R<(String, Sum
         }
     }
     if !bullets.is_empty() {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&lessons_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&lessons_path)?;
         writeln!(
             f,
             "
@@ -636,8 +633,7 @@ fn write_at_scope(conn: &Connection, root: &Path, scope: &str) -> R<(String, Sum
         crate::store::restrict(&lessons_path);
     }
     let aar_path = root.join("AAR.md");
-    std::fs::write(&aar_path, &text)?;
-    crate::store::restrict(&aar_path);
+    crate::store::write_private(&aar_path, text.as_bytes())?;
     tx.commit()?;
     Ok((text, summary))
 }

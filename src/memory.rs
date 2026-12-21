@@ -11,6 +11,7 @@
 //! of them, keeping recent memories verbatim and collapsing old ones. The log is
 //! the only truth: `forget` drops a summary and the next nap rebuilds it.
 
+use crate::config::Settings;
 use crate::store::R;
 use crate::util;
 use rusqlite::{params, Connection};
@@ -100,7 +101,28 @@ pub fn max_entry_chars() -> usize {
     280
 }
 
+/// Fit one entry to a byte limit on a character boundary.
+pub fn fit_entry(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let ell = "…".len();
+    let mut end = if limit > ell { limit - ell } else { limit };
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_string();
+    if limit > ell && !out.is_empty() && out.len() + ell <= limit {
+        out.push('…');
+    }
+    out
+}
+
 pub fn check(text: &str) -> R<String> {
+    check_with(text, max_entry_chars())
+}
+
+pub fn check_with(text: &str, limit: usize) -> R<String> {
     let text = text.trim();
     if text.is_empty() {
         return crate::die("Empty. A memory is one line of text.");
@@ -108,11 +130,11 @@ pub fn check(text: &str) -> R<String> {
     if text.contains('\n') || text.contains('\r') {
         return crate::die("A memory is one line: merge them, or note them separately.");
     }
-    if text.len() > max_entry_chars() {
+    if text.len() > limit {
         return crate::die(format!(
             "Too long: {} bytes, limit {}. Compress it further.",
             text.len(),
-            max_entry_chars()
+            limit
         ));
     }
     Ok(text.to_string())
@@ -121,7 +143,7 @@ pub fn check(text: &str) -> R<String> {
 /// Append one memory. `seq` is assigned inside the same statement, so parallel
 /// sessions cannot be handed the same id.
 pub fn append(conn: &Connection, scope: &str, day: &str, text: &str) -> R<i64> {
-    let text = check(text)?;
+    let text = check_with(text, Settings::load(conn).entry_chars)?;
     let seq: i64 = conn.query_row(
         "INSERT INTO memory(scope,seq,day,text)
          SELECT ?1, COALESCE(MAX(seq),-1)+1, ?2, ?3 FROM memory WHERE scope=?1
@@ -175,7 +197,7 @@ pub fn block_put(conn: &Connection, scope: &str, lo: i64, hi: i64, text: &str) -
     if !is_aligned(lo, hi) || hi - lo < 2 {
         return crate::die(format!("{} is not a block.", fmt_block(lo, hi - 1)));
     }
-    let text = check(text)?;
+    let text = check_with(text, Settings::load(conn).entry_chars)?;
     let t = len(conn, scope)?;
     let todo = pending(conn, scope, t)?;
     if todo.first() != Some(&(lo, hi)) {
@@ -234,11 +256,11 @@ pub fn pending(conn: &Connection, scope: &str, t: i64) -> R<Vec<(i64, i64)>> {
     while size <= t {
         // Find which slots of this size exist by querying their `lo` values.
         let expected_slots = t / size;
-        let have: Vec<i64> = {
+        let have: std::collections::HashSet<i64> = {
             let mut st =
                 conn.prepare("SELECT lo FROM block WHERE scope=?1 AND hi-lo=?2 ORDER BY lo")?;
             let rows = st.query_map(params![scope, size], |r| r.get(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
+            rows.collect::<Result<std::collections::HashSet<_>, _>>()?
         };
         // Find missing slots by checking each expected position.
         for k in 0..expected_slots {
@@ -321,7 +343,7 @@ pub fn nap_prompt(conn: &Connection, scope: &str, lo: i64, hi: i64, left: usize)
          Run: rushd nap {} \"<your line>\"",
         fmt_block(lo, hi - 1),
         scope,
-        max_entry_chars(),
+        Settings::load(conn).entry_chars,
         body,
         tail,
         fmt_block(lo, hi - 1)
@@ -346,6 +368,32 @@ fn render_block(conn: &Connection, scope: &str, lo: i64, hi: i64) -> R<Option<St
     Ok(block_get(conn, scope, lo, hi)?.map(|text| format!("#{}-{} {}", lo, hi - 1, text)))
 }
 
+fn cover_lines(
+    conn: &Connection,
+    scope: &str,
+    budget: usize,
+    t: i64,
+) -> R<Result<Vec<String>, String>> {
+    let mut lines: Vec<String> = Vec::new();
+    for (lo, hi) in cover(t, budget) {
+        match render_block(conn, scope, lo, hi)? {
+            Some(line) => lines.push(line),
+            None => {
+                let nap = next_nap(conn, scope)?;
+                let pending = pending_count(conn, scope, t)?;
+                return Ok(Err(format!(
+                    "Cannot wake: the memory context needs #{}, which is not compressed yet.\n\
+                     Do the {} below, then run `rushd wake` again.\n\n{}",
+                    fmt_block(lo, hi - 1),
+                    plural(pending, "compression"),
+                    nap.unwrap_or_default()
+                )));
+            }
+        }
+    }
+    Ok(Ok(lines))
+}
+
 /// Read the memory. Returns the full document, already paged.
 pub fn wake(
     conn: &Connection,
@@ -368,24 +416,12 @@ pub fn wake(
             scope
         ));
     }
-    let mut lines: Vec<String> = Vec::new();
-    for (lo, hi) in cover(t, budget) {
-        match render_block(conn, scope, lo, hi)? {
-            Some(line) => lines.push(line),
-            None => {
-                let nap = next_nap(conn, scope)?;
-                let pending = pending_count(conn, scope, t)?;
-                return Ok(format!(
-                    "Cannot wake: the memory context needs #{}, which is not compressed yet.\n\
-                     Do the {} below, then run `rushd wake` again.\n\n{}",
-                    fmt_block(lo, hi - 1),
-                    plural(pending, "compression"),
-                    nap.unwrap_or_default()
-                ));
-            }
-        }
-    }
-    let parts = paginate(&lines);
+    let lines = match cover_lines(conn, scope, budget, t)? {
+        Ok(lines) => lines,
+        Err(msg) => return Ok(msg),
+    };
+    let s = Settings::load(conn);
+    let parts = paginate(&lines, s.part_lines, s.part_chars);
     if part == 0 || part > parts.len() {
         return crate::die(format!(
             "No part {}. The memory has {}.",
@@ -420,13 +456,29 @@ pub fn wake(
     Ok(out)
 }
 
-/// Wake several scopes, splitting the budget between them.
+/// Wake several scopes, splitting the budget between them.  Every line is
+/// included: a worker brief must not stop at part 1 of a paged memory.
 pub fn wake_many(conn: &Connection, scopes: &[String], budget: usize) -> R<String> {
     let mut out = String::new();
     let share = std::cmp::max(8, budget / std::cmp::max(1, scopes.len()));
     for scope in scopes {
         out.push_str(&format!("\n### memory `{}`\n", scope));
-        out.push_str(&wake(conn, scope, share, 1, None)?);
+        let t = len(conn, scope)?;
+        if t == 0 {
+            out.push_str(&wake(conn, scope, share, 1, None)?);
+        } else {
+            match cover_lines(conn, scope, share, t)? {
+                Err(msg) => out.push_str(&msg),
+                Ok(lines) => {
+                    out.push_str(&lines.join("\n"));
+                    out.push_str("\nYou are awake.");
+                    if let Some(nap) = next_nap(conn, scope)? {
+                        out.push('\n');
+                        out.push_str(&nap);
+                    }
+                }
+            }
+        }
         out.push('\n');
     }
     Ok(out.trim().to_string())
@@ -513,13 +565,13 @@ pub fn forget(conn: &Connection, scope: &str, lo: i64, hi: i64) -> R<String> {
     ))
 }
 
-fn paginate(lines: &[String]) -> Vec<Vec<String>> {
+fn paginate(lines: &[String], max_lines: usize, max_chars: usize) -> Vec<Vec<String>> {
     let mut parts: Vec<Vec<String>> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
     let mut size = 0usize;
     for line in lines {
         let n = line.len() + 1;
-        if !cur.is_empty() && (cur.len() >= 500 || size + n > 20_000) {
+        if !cur.is_empty() && (cur.len() >= max_lines || size + n > max_chars) {
             parts.push(std::mem::take(&mut cur));
             size = 0;
         }
@@ -681,6 +733,35 @@ mod tests {
         append(&conn, "b", "2026-01-01", "two").unwrap();
         assert_eq!(len(&conn, "a").unwrap(), 1);
         assert_eq!(get(&conn, "b", 0).unwrap().unwrap().1, "two");
+    }
+
+    #[test]
+    fn entry_chars_setting_limits_appends() {
+        let conn = mem();
+        Settings::save(&conn, "ENTRY_CHARS", serde_json::json!(10)).unwrap();
+        assert!(append(&conn, "g", "2026-01-01", "12345678901").is_err());
+        assert!(append(&conn, "g", "2026-01-01", "1234567890").is_ok());
+    }
+
+    #[test]
+    fn part_settings_control_wake_pagination() {
+        let conn = mem();
+        append(&conn, "g", "2026-01-01", "one").unwrap();
+        append(&conn, "g", "2026-01-01", "two").unwrap();
+        Settings::save(&conn, "PART_LINES", serde_json::json!(1)).unwrap();
+        let out = wake(&conn, "g", 96, 1, None).unwrap();
+        assert!(out.contains("part 1 of 2"), "{}", out);
+    }
+
+    #[test]
+    fn wake_many_includes_every_page() {
+        let conn = mem();
+        append(&conn, "g", "2026-01-01", "one").unwrap();
+        append(&conn, "g", "2026-01-01", "two").unwrap();
+        Settings::save(&conn, "PART_LINES", serde_json::json!(1)).unwrap();
+        let out = wake_many(&conn, &["g".to_string()], 96).unwrap();
+        assert!(out.contains("one") && out.contains("two"), "{}", out);
+        assert!(!out.contains("Not awake yet"), "{}", out);
     }
 
     #[test]
