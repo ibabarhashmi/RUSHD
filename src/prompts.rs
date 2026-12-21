@@ -32,7 +32,7 @@ Rules:
   its reason, a lesson. One line, max 280 bytes.
 "#,
         dir = t.dir,
-        scope = t.scope,
+        scope = util::one_line(&t.scope),
     ))
 }
 

@@ -50,15 +50,12 @@ use std::path::{Path, PathBuf};
 /// - `src/doctor.rs` — an unreadable schema row falls back to the `meta`
 ///   table, then to `0`, which makes the schema check complain.
 /// - `src/kernel.rs` — an unreadable scope falls back to the default project;
-///   an unreadable policy allow-list stops nobody, so it fails closed; an
-///   unreadable `stopped.*` row counts as "not stopped".
+///   an unreadable `stopped.*` row counts as "not stopped".  The policy
+///   allow-list is strict: a corrupt row must not admit everyone.
 const ALLOWED: &[(&str, &[&str])] = &[
     ("src/config.rs", &["brain", "settings.{}"]),
     ("src/doctor.rs", &["schema"]),
-    (
-        "src/kernel.rs",
-        &["settings.POLICY_ALLOW", "stopped.{}", "thread_scope.{}"],
-    ),
+    ("src/kernel.rs", &["stopped.{}", "thread_scope.{}"]),
 ];
 
 /// The marker that lets a strict read handle its error on purpose.  It must
