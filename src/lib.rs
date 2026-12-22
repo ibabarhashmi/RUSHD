@@ -3,6 +3,9 @@
 //! The loop belongs to Rushd; the model is a pure function behind a `brain`
 //! adapter. Storage is one SQLite file. Every external effect is a row.
 
+#[cfg(not(unix))]
+compile_error!("Rushd currently supports Unix platforms only (macOS and Linux).");
+
 pub mod aar;
 pub mod brain;
 pub mod cli;
