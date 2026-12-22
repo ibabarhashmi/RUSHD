@@ -259,7 +259,7 @@ pub fn ensure_token() -> R<String> {
     let path = token_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
-        store::restrict(dir);
+        store::restrict(dir)?;
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -272,7 +272,7 @@ pub fn ensure_token() -> R<String> {
         Ok(mut f) => {
             f.write_all(token.as_bytes())?;
             f.flush()?;
-            store::restrict(&path);
+            store::restrict(&path)?;
             Ok(token)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -323,8 +323,12 @@ fn authorized(req: &Request, token: Option<&str>) -> bool {
     let given = req
         .header(TOKEN_HEADER)
         .or_else(|| {
-            req.header("authorization")
-                .and_then(|v| v.strip_prefix("Bearer "))
+            req.header("authorization").and_then(|v| {
+                let v = v.trim();
+                v.get(..7)
+                    .filter(|p| p.eq_ignore_ascii_case("Bearer "))
+                    .map(|_| &v[7..])
+            })
         })
         .unwrap_or("")
         .trim();
@@ -551,7 +555,15 @@ pub fn handle(
                 .unwrap_or("")
                 .to_string();
             let at = if at.is_empty() { util::now() } else { at };
-            let meta = payload.get("meta").cloned().unwrap_or_else(|| json!({}));
+            let meta = {
+                let mut meta = payload.get("meta").cloned().unwrap_or_else(|| json!({}));
+                // Dedupe keys are transport state, like source and actor: a
+                // caller must not be able to collide or drop triggers.
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.remove("dedupe");
+                }
+                meta
+            };
             match kernel::receive(conn, source, &thread, actor, &text, &at, meta) {
                 Ok(r) => (
                     200,
@@ -616,10 +628,23 @@ pub fn serve(addr: &str) -> R<()> {
     // One store for the front door: the schema runs once, not per request.
     let conn = Arc::new(Mutex::new(store::open_default()?));
     let live = Arc::new(AtomicUsize::new(0));
+    struct Live(Arc<AtomicUsize>);
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
-                if live.load(Ordering::SeqCst) >= MAX_HANDLERS {
+                let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                let acquired = live
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        (n < MAX_HANDLERS).then_some(n + 1)
+                    })
+                    .is_ok();
+                if !acquired {
                     let _ = respond(
                         &mut stream,
                         503,
@@ -628,12 +653,10 @@ pub fn serve(addr: &str) -> R<()> {
                     continue;
                 }
                 let conn = Arc::clone(&conn);
-                let live = Arc::clone(&live);
+                let guard = Live(Arc::clone(&live));
                 let token = token.clone();
-                live.fetch_add(1, Ordering::SeqCst);
-                std::thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    let _guard = guard;
                     match read_request(&mut stream) {
                         Ok(Some(req)) => {
                             let mut guard = match conn.lock() {
@@ -645,7 +668,6 @@ pub fn serve(addr: &str) -> R<()> {
                                         &json!({"ok": false, "error": "store poisoned"})
                                             .to_string(),
                                     );
-                                    live.fetch_sub(1, Ordering::SeqCst);
                                     return;
                                 }
                             };
@@ -661,8 +683,10 @@ pub fn serve(addr: &str) -> R<()> {
                             );
                         }
                     }
-                    live.fetch_sub(1, Ordering::SeqCst);
                 });
+                if spawned.is_err() {
+                    eprintln!("rushd: cannot spawn a request handler; dropping the connection");
+                }
             }
             Err(_) => continue,
         }

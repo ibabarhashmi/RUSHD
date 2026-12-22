@@ -319,19 +319,97 @@ fn split_command(raw: &str) -> crate::Res<Vec<String>> {
     Ok(parts)
 }
 
+/// Read a child pipe to EOF, keeping at most `cap` bytes and reporting whether
+/// more arrived.  Draining the rest avoids blocking a child on a full pipe.
+fn read_capped<R: std::io::Read>(mut reader: R, cap: usize) -> Result<(Vec<u8>, bool), String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok((buf, truncated));
+        }
+        if buf.len() < cap {
+            let take = (cap - buf.len()).min(n);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+}
+
+/// Wait for a reader/writer thread without letting a stray descendant stall
+/// the turn.  On timeout, kill the process group and try once more before
+/// detaching the thread.
+fn finish_thread<T: Send + 'static>(
+    rx: std::sync::mpsc::Receiver<T>,
+    handle: std::thread::JoinHandle<()>,
+    pgid: i32,
+    program: &str,
+    stream: &str,
+) -> crate::Res<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    const JOIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+    match rx.recv_timeout(JOIN_BUDGET) {
+        Ok(v) => {
+            let _ = handle.join();
+            return Ok(v);
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            return crate::die(format!(
+                "brain `{}` {} stopped unexpectedly",
+                program, stream
+            ));
+        }
+        Err(RecvTimeoutError::Timeout) => {}
+    }
+    crate::tools::kill_group(pgid);
+    match rx.recv_timeout(JOIN_BUDGET) {
+        Ok(v) => {
+            let _ = handle.join();
+            Ok(v)
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            crate::die(format!(
+                "brain `{}` {} stopped unexpectedly",
+                program, stream
+            ))
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            drop(handle);
+            crate::die(format!(
+                "brain `{}` {} did not close after the turn ended",
+                program, stream
+            ))
+        }
+    }
+}
+
 impl Brain for CliBrain {
     fn step(&self, system: &str, msgs: &[Msg], tools: &[ToolSpec]) -> crate::Res<Step> {
         let prompt = render(system, msgs, tools);
         if prompt.len() > 400_000 {
             return crate::die("prompt too large for a CLI brain; spill more context");
         }
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        use std::sync::mpsc;
+        const MAX_OUTPUT: u64 = 5 * 1024 * 1024;
         let mut cmd = self.command()?;
         let program = cmd.remove(0);
         // The prompt carries memory and tool output: stdin keeps it out of
-        // the process table.
+        // the process table.  The child gets its own process group so a
+        // timeout kills descendants that would otherwise hold the pipes open.
         let mut command = Command::new(&program);
         command
             .args(&cmd)
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -340,28 +418,93 @@ impl Brain for CliBrain {
         }
         command.env_remove("RUSHD_TOKEN");
         command.env_remove("RUSHD_BRAIN_CMD");
+        command.env_remove("CURL_HOME");
         let mut child = command
             .spawn()
             .map_err(|e| crate::Error::Msg(format!("brain `{}` not runnable: {}", program, e)))?;
-        child
+        let pgid = child.id() as i32;
+        // Write stdin on a thread: a harness that answers before it drains a
+        // large prompt must not deadlock two full pipes.
+        let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| crate::Error::Msg(format!("brain `{}`: no stdin", program)))?
-            .write_all(prompt.as_bytes())
-            .map_err(|e| crate::Error::Msg(format!("brain `{}`: {}", program, e)))?;
-        let out = child
-            .wait_with_output()
-            .map_err(|e| crate::Error::Msg(format!("brain `{}`: {}", program, e)))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
+            .ok_or_else(|| crate::Error::Msg(format!("brain `{}`: no stdin", program)))?;
+        let prompt_bytes = prompt.into_bytes();
+        let (in_tx, in_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _ = in_tx.send(stdin.write_all(&prompt_bytes));
+        });
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| crate::Error::Msg(format!("brain `{}`: no stdout", program)))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| crate::Error::Msg(format!("brain `{}`: no stderr", program)))?;
+        let (out_tx, out_rx) = mpsc::channel();
+        let out_reader = std::thread::spawn(move || {
+            let _ = out_tx.send(read_capped(stdout, MAX_OUTPUT as usize));
+        });
+        let (err_tx, err_rx) = mpsc::channel();
+        let err_reader = std::thread::spawn(move || {
+            let _ = err_tx.send(read_capped(stderr, 64 * 1024));
+        });
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| crate::Error::Msg(format!("brain `{}`: {}", program, e)))?
+            {
+                break status;
+            }
+            if start.elapsed() > PROVIDER_BUDGET {
+                crate::tools::kill_group(pgid);
+                let _ = child.kill();
+                let _ = child.wait();
+                // Do not join: an escaped descendant could still hold a pipe.
+                drop((writer, out_reader, err_reader));
+                return crate::die(format!(
+                    "brain `{}` timed out after {}s",
+                    program,
+                    PROVIDER_BUDGET.as_secs()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        // Any descendant left behind by the turn must not hold the pipes open.
+        crate::tools::kill_group(pgid);
+        let writer_res = finish_thread(in_rx, writer, pgid, &program, "stdin")?;
+        let out_res = finish_thread(out_rx, out_reader, pgid, &program, "stdout")?;
+        let (stderr, _) = match finish_thread(err_rx, err_reader, pgid, &program, "stderr")? {
+            Ok(v) => v,
+            Err(e) => return crate::die(format!("brain `{}`: stderr: {}", program, e)),
+        };
+        if !status.success() {
+            let err = String::from_utf8_lossy(&stderr);
             return crate::die(format!(
                 "brain `{}` failed ({}): {}",
                 program,
-                out.status,
+                status,
                 util::clip(err.trim(), 400)
             ));
         }
-        Ok(parse_step(&String::from_utf8_lossy(&out.stdout)))
+        match writer_res {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => return crate::die(format!("brain `{}`: stdin: {}", program, e)),
+        }
+        let (stdout, truncated) = match out_res {
+            Ok(v) => v,
+            Err(e) => return crate::die(format!("brain `{}`: stdout: {}", program, e)),
+        };
+        if truncated {
+            return crate::die(format!(
+                "brain `{}` output exceeded {} bytes",
+                program, MAX_OUTPUT
+            ));
+        }
+        Ok(parse_step(&String::from_utf8_lossy(&stdout)))
     }
     fn name(&self) -> String {
         format!("cli:{}", self.preset)
@@ -755,17 +898,20 @@ impl HttpBrain {
             text: format!("brain http: cannot write the scratch dir: {}", e),
             retriable: false,
         })?;
-        crate::store::restrict(&dir);
+        crate::store::restrict(&dir).map_err(|e| ProviderFailure {
+            text: format!("brain http: cannot restrict the scratch dir: {}", e),
+            retriable: false,
+        })?;
         let cfg_path = dir.join("curl.conf");
         let mut cfg = String::new();
         for (k, v) in headers {
-            cfg.push_str(&format!("header = \"{}: {}\"\n", k, v.replace('"', "\\\"")));
+            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+            cfg.push_str(&format!("header = \"{}: {}\"\n", k, escaped));
         }
-        std::fs::write(&cfg_path, &cfg).map_err(|e| ProviderFailure {
+        crate::store::write_private(&cfg_path, cfg.as_bytes()).map_err(|e| ProviderFailure {
             text: format!("brain http: cannot write the curl config: {}", e),
             retriable: false,
         })?;
-        crate::store::restrict(&cfg_path);
 
         let mut cmd = Command::new("curl");
         // The key travels in the restricted config file, not in the child's
@@ -775,13 +921,17 @@ impl HttpBrain {
         }
         cmd.env_remove("RUSHD_TOKEN");
         cmd.env_remove("RUSHD_BRAIN_CMD");
+        cmd.env_remove("CURL_HOME");
         cmd.args([
+            "-q",
             "-sS",
             "-X",
             "POST",
             url,
             "-H",
             "content-type: application/json",
+            "--max-filesize",
+            "5242880",
         ]);
         cmd.arg("-K").arg(&cfg_path);
         // One attempt may not outlive the budget the whole call has left.
@@ -1039,6 +1189,61 @@ printf '%s' '{"thought":"","tool":"finish","args":{"kind":"ready","text":"ok"}}'
             !env.contains("TOKEN"),
             "the child inherited RUSHD_TOKEN: {}",
             env
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_capped_reports_truncation() {
+        let (buf, cut) = read_capped(&b"abcdef"[..], 3).unwrap();
+        assert_eq!(buf, b"abc");
+        assert!(cut);
+        let (buf, cut) = read_capped(&b"abc"[..], 3).unwrap();
+        assert_eq!(buf, b"abc");
+        assert!(!cut);
+    }
+
+    #[test]
+    fn cli_brain_does_not_wait_for_descendants_holding_pipes() {
+        let _lock = crate::evals::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rushd-brain-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-brain.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat >/dev/null
+sleep 10 &
+printf '%s' '{"thought":"","tool":"finish","args":{"kind":"ready","text":"ok"}}'
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let prev = std::env::var("RUSHD_BRAIN_CMD").ok();
+        std::env::set_var("RUSHD_BRAIN_CMD", &script);
+        let brain = CliBrain {
+            preset: "custom".into(),
+            model: String::new(),
+        };
+        let started = std::time::Instant::now();
+        let res = brain.step("hello", &[], &[]);
+        let elapsed = started.elapsed();
+        match prev {
+            Some(v) => std::env::set_var("RUSHD_BRAIN_CMD", v),
+            None => std::env::remove_var("RUSHD_BRAIN_CMD"),
+        }
+        res.expect("the scripted brain answers");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "brain waited {:?} for a descendant holding its pipes",
+            elapsed
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -25,38 +25,25 @@ fn is_internal(ip: &IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.octets()[0] >= 240 // reserved
                 || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]) // CGNAT
+                || (v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 0) // protocol assignments
+                || (v4.octets()[0] == 198 && (v4.octets()[1] == 18 || v4.octets()[1] == 19)) // benchmarking
                 || v4 == &Ipv4Addr::new(169, 254, 169, 254) // metadata
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local
                 || (v6.segments()[0] & 0xffc0) == 0xfe80 // link local
-                || v6.to_ipv4_mapped().map(|v| is_internal(&IpAddr::V4(v))).unwrap_or(false)
+                || (v6.segments()[0] & 0xffc0) == 0xfec0 // site local
+                || v6.to_ipv4()
+                    .map(|v| is_internal(&IpAddr::V4(v)))
+                    .unwrap_or(false)
         }
     }
-}
-
-fn host_of(url: &str) -> crate::Res<String> {
-    // The scheme is case-insensitive, as curl reads it.  Only the scheme is
-    // lower-cased: the rest of the URL is data and keeps its case.
-    let rest = if url
-        .get(.."https://".len())
-        .map(|p| p.eq_ignore_ascii_case("https://"))
-        .unwrap_or(false)
-    {
-        &url["https://".len()..]
-    } else if url
-        .get(.."http://".len())
-        .map(|p| p.eq_ignore_ascii_case("http://"))
-        .unwrap_or(false)
-    {
-        &url["http://".len()..]
-    } else {
-        return crate::die("only http(s) URLs are allowed");
-    };
-    Ok(authority_of(rest)?.0)
 }
 
 /// The host of a URL's authority, and whether the authority carried
@@ -184,19 +171,24 @@ pub fn check(url: &str, settings: &Settings) -> crate::Res<()> {
 /// Check a URL and, for a hostname, return a curl `--resolve` pin so the
 /// address that passed the egress rule is the address curl connects to.
 pub fn check_and_pin(url: &str, settings: &Settings) -> crate::Res<Option<String>> {
-    let host = host_of(url)?;
-    if settings.egress_allow.iter().any(|allowed| {
+    // target_of refuses userinfo, a bad scheme and numeric host tricks in one
+    // parser, so the egress check and the command that runs curl agree.
+    let (_, host) = target_of(url)?;
+    let allowed = settings.egress_allow.iter().any(|allowed| {
         host == *allowed || (allowed.starts_with('.') && host.ends_with(allowed.as_str()))
-    }) {
-        return Ok(None);
-    }
-    if BLOCKED_HOSTS.contains(&host.as_str()) {
-        return crate::die(format!("egress refused: {} is internal", host));
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_internal(&ip) {
+    });
+    if !allowed {
+        if BLOCKED_HOSTS.contains(&host.as_str()) {
             return crate::die(format!("egress refused: {} is internal", host));
         }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_internal(&ip) {
+                return crate::die(format!("egress refused: {} is internal", host));
+            }
+            return Ok(None);
+        }
+    } else if host.parse::<IpAddr>().is_ok() {
+        // An allowlisted IP literal needs no resolution or pin.
         return Ok(None);
     }
     let port = port_of(url)?;
@@ -206,7 +198,9 @@ pub fn check_and_pin(url: &str, settings: &Settings) -> crate::Res<Option<String
         .map_err(|e| crate::Error::Msg(format!("egress refused: cannot resolve {}: {}", host, e)))?
         .map(|a| a.ip())
         .collect();
-    if addrs.is_empty() || addrs.iter().any(is_internal) {
+    // The allowlist decides policy; it does not skip the pin. A name allowed
+    // to resolve internally still gets pinned to the address checked here.
+    if addrs.is_empty() || (!allowed && addrs.iter().any(is_internal)) {
         return crate::die(format!(
             "egress refused: {} resolves to an internal address",
             host
@@ -332,6 +326,42 @@ mod tests {
     fn a_target_without_a_host_is_refused() {
         for url in ["http://", "http:///v1", "http://:8000/v1"] {
             assert!(target_of(url).is_err(), "{} must be refused", url);
+        }
+    }
+
+    #[test]
+    fn userinfo_is_refused_on_every_egress_path() {
+        let s = settings();
+        for url in [
+            "http://localhost:8123@evil.example/v1",
+            "https://user:pass@example.com/v1",
+        ] {
+            assert!(check(url, &s).is_err(), "should refuse {}", url);
+            assert!(check_and_pin(url, &s).is_err(), "should refuse {}", url);
+        }
+    }
+
+    #[test]
+    fn an_allowlisted_hostname_is_still_pinned() {
+        let mut s = settings();
+        s.egress_allow = vec!["example.com".to_string()];
+        let pin = check_and_pin("https://example.com/docs", &s)
+            .unwrap()
+            .expect("an allowlisted hostname must still be pinned");
+        assert!(pin.starts_with("example.com:443:"), "{}", pin);
+    }
+
+    #[test]
+    fn extra_internal_ranges_are_refused() {
+        let s = settings();
+        for url in [
+            "http://224.0.0.1/",
+            "http://240.0.0.1/",
+            "http://198.18.0.1/",
+            "http://192.0.0.1/",
+            "http://[ff02::1]/",
+        ] {
+            assert!(check(url, &s).is_err(), "should refuse {}", url);
         }
     }
 

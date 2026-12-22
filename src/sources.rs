@@ -140,6 +140,7 @@ pub fn poll_http(conn: &mut Connection, url: &str, thread: &str) -> R<Vec<kernel
     for name in [
         "RUSHD_TOKEN",
         "RUSHD_BRAIN_CMD",
+        "CURL_HOME",
         "http_proxy",
         "https_proxy",
         "all_proxy",
@@ -152,6 +153,7 @@ pub fn poll_http(conn: &mut Connection, url: &str, thread: &str) -> R<Vec<kernel
         cmd.env_remove(name);
     }
     cmd.args([
+        "-q",
         "-sS",
         "--proto",
         "=http,https",

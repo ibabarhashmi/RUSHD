@@ -18,14 +18,37 @@ pub const WRITE_CAP_BYTES: usize = 1_000_000;
 /// Streams the file so a large file never sits in memory.
 fn edit_file(path: &Path, old: &str, new: &str) -> R<()> {
     use std::io::{BufReader, BufWriter, Read, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     if old.is_empty() {
         return crate::die("edit: `old` must not be empty");
     }
     let src = std::fs::File::open(path)
         .map_err(|e| crate::Error::Msg(format!("edit {}: {}", path.display(), e)))?;
+    let perms = src
+        .metadata()
+        .map_err(|e| crate::Error::Msg(format!("edit {}: {}", path.display(), e)))?
+        .permissions();
     let mut reader = BufReader::new(src);
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    let dst = std::fs::File::create(&tmp_path)
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "edit.tmp".into());
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let dst = opts
+        .open(&tmp_path)
         .map_err(|e| crate::Error::Msg(format!("edit temp {}: {}", tmp_path.display(), e)))?;
     let mut writer = BufWriter::new(dst);
     let old_bytes = old.as_bytes();
@@ -76,7 +99,14 @@ fn edit_file(path: &Path, old: &str, new: &str) -> R<()> {
         return Err(e);
     }
     drop(writer);
-    std::fs::rename(&tmp_path, path)?;
+    if let Err(e) = std::fs::set_permissions(&tmp_path, perms) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -181,12 +211,15 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
             // Read at most a window of bytes, not the whole file.
             let file = std::fs::File::open(&path)
                 .map_err(|e| crate::Error::Msg(format!("read {}: {}", path.display(), e)))?;
-            let mut text = String::new();
+            let mut text = Vec::new();
             {
                 use std::io::Read;
                 let mut limited = file.take(READ_CAP_BYTES);
-                limited.read_to_string(&mut text)?;
+                limited.read_to_end(&mut text)?;
             }
+            // The cap can split a multibyte character: show the bytes we kept
+            // instead of failing the whole read as invalid UTF-8.
+            let text = String::from_utf8_lossy(&text);
             let lines: Vec<&str> = text.lines().skip(offset).take(limit).collect();
             Ok(format!(
                 "{} ({} lines)\n{}",
@@ -304,6 +337,7 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
             for name in [
                 "RUSHD_TOKEN",
                 "RUSHD_BRAIN_CMD",
+                "CURL_HOME",
                 "http_proxy",
                 "https_proxy",
                 "all_proxy",
@@ -316,6 +350,7 @@ pub fn run(ctx: &Ctx, tool: &str, args: &Value) -> R<String> {
                 cmd.env_remove(name);
             }
             cmd.args([
+                "-q",
                 "-sS",
                 "--proto",
                 "=http,https",
@@ -375,6 +410,9 @@ fn str_arg(args: &Value, name: &str) -> R<String> {
 /// final component may not be a symlink.  A lexical check alone would let a
 /// link inside the ticket point anywhere on the disk.
 pub fn safe_path(root: &Path, rel: &str) -> R<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return crate::die("the ticket directory is empty");
+    }
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let candidate = if Path::new(rel).is_absolute() {
         PathBuf::from(rel)
@@ -479,7 +517,7 @@ pub fn shell(cmd: &str, cwd: &Path, timeout_secs: u64) -> R<(i32, String)> {
     );
     let dir = std::env::temp_dir().join(unique);
     std::fs::create_dir_all(&dir)?;
-    crate::store::restrict(&dir);
+    crate::store::restrict(&dir)?;
     let out_path = dir.join("out");
     let err_path = dir.join("err");
     let out = std::fs::File::create(&out_path)?;
@@ -561,7 +599,7 @@ fn read_capped(path: &Path, cap: u64) -> R<String> {
 
 /// Kill the whole process group.  `sh -c` spawns children; killing only the
 /// shell leaves orphans running.
-fn kill_group(pgid: i32) {
+pub(crate) fn kill_group(pgid: i32) {
     let _ = Command::new("kill")
         .args(["-9", &format!("-{}", pgid)])
         .stdout(Stdio::null())
@@ -718,6 +756,36 @@ mod tests {
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "head\nmerged\nlines\ntail\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_keeps_file_permissions() {
+        let dir = scratch("edit-mode");
+        let path = dir.join("mode.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let before = std::fs::metadata(&path).unwrap().permissions();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::DDL_FOR_TESTS).unwrap();
+        let ctx = ctx_for(&conn, &dir);
+        run(
+            &ctx,
+            "edit",
+            &json!({"path": "mode.txt", "old": "old", "new": "new"}),
+        )
+        .unwrap();
+        let after = std::fs::metadata(&path).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(before.mode(), after.mode());
+        }
+        let _ = (before, after);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

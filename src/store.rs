@@ -7,8 +7,7 @@ pub type R<T> = Result<T, crate::Error>;
 
 pub const SCHEMA_VERSION: i64 = 1;
 
-const DDL: &str = r#"
-PRAGMA journal_mode=WAL;
+const PRAGMAS: &str = r#"
 PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
 -- A deleted row must not stay readable in the file's free pages: the store
@@ -16,7 +15,9 @@ PRAGMA foreign_keys=ON;
 PRAGMA secure_delete=ON;
 -- Sorts and big queries must not write the store's contents to /tmp.
 PRAGMA temp_store=MEMORY;
+"#;
 
+const DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS event(
@@ -124,45 +125,86 @@ pub const DDL_FOR_TESTS: &str = DDL;
 pub fn open(path: &Path) -> R<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
-        restrict(dir);
+        restrict(dir)?;
     }
-    let _fresh = !path.exists();
+    let existed_nonempty = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
     let conn = Connection::open(path)?;
     // Always re-assert permissions: the store must be owner-only even if it
     // was previously opened with a permissive umask.
-    restrict(path);
-    // Also restrict WAL/SHM sidecars if they exist.
+    restrict(path)?;
+    restrict_sidecars(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    let has_meta: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_meta == 0 {
+        if existed_nonempty {
+            return crate::die("store has no meta table; refusing to open");
+        }
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        conn.execute_batch(PRAGMAS)?;
+        conn.execute_batch(DDL)?;
+        conn.execute(
+            "INSERT INTO meta(k,v) VALUES('schema',?1)",
+            params![SCHEMA_VERSION.to_string()],
+        )?;
+        restrict_sidecars(path)?;
+    } else {
+        use rusqlite::OptionalExtension;
+        let schema: Option<String> = conn
+            .query_row("SELECT v FROM meta WHERE k='schema'", [], |r| r.get(0))
+            .optional()?;
+        let Some(schema) = schema else {
+            return crate::die("store has no schema version; refusing to open");
+        };
+        let version: i64 = schema.parse().map_err(|_| {
+            crate::Error::Msg(format!(
+                "store schema version '{}' is not a number; refusing to open",
+                schema
+            ))
+        })?;
+        if version != SCHEMA_VERSION {
+            return crate::die(format!(
+                "store schema {} does not match this binary's schema {}; refusing to open",
+                version, SCHEMA_VERSION
+            ));
+        }
+        // Connection-local settings still apply on the fast path: an existing
+        // store must not repeat the schema DDL or the meta write on every open.
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        conn.execute_batch(PRAGMAS)?;
+    }
+    Ok(conn)
+}
+
+fn restrict_sidecars(path: &Path) -> R<()> {
     if let Some(dir) = path.parent() {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         for suffix in ["-wal", "-shm"] {
             let sidecar = dir.join(format!("{}{}", stem, suffix));
             if sidecar.exists() {
-                restrict(&sidecar);
+                restrict(&sidecar)?;
             }
         }
     }
-    conn.busy_timeout(std::time::Duration::from_secs(30))?;
-    conn.execute_batch(DDL)?;
-    conn.execute(
-        "INSERT INTO meta(k,v) VALUES('schema',?1) ON CONFLICT(k) DO NOTHING",
-        params![SCHEMA_VERSION.to_string()],
-    )?;
-    Ok(conn)
+    Ok(())
 }
 
 /// Owner-only permissions.  The store holds prompts, tool output and replies;
 /// other local users have no business reading them.
 #[cfg(unix)]
-pub fn restrict(path: &Path) {
+pub fn restrict(path: &Path) -> R<()> {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mut perms = meta.permissions();
-        let want = if meta.is_dir() { 0o700 } else { 0o600 };
-        if perms.mode() & 0o777 != want {
-            perms.set_mode(want);
-            let _ = std::fs::set_permissions(path, perms);
-        }
+    let meta = std::fs::metadata(path)?;
+    let mut perms = meta.permissions();
+    let want = if meta.is_dir() { 0o700 } else { 0o600 };
+    if perms.mode() & 0o777 != want {
+        perms.set_mode(want);
+        std::fs::set_permissions(path, perms)?;
     }
+    Ok(())
 }
 
 /// Write a file owner-only from the first byte: no window where another
@@ -179,12 +221,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> R<()> {
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.flush()?;
-    restrict(path);
+    restrict(path)?;
     Ok(())
 }
-
-#[cfg(not(unix))]
-pub fn restrict(_path: &Path) {}
 
 pub fn open_default() -> R<Connection> {
     open(&crate::config::db_path())
@@ -629,6 +668,54 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_with_the_wrong_schema_is_refused() {
+        let dir = std::env::temp_dir().join(format!("rushd-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rushd.db");
+        {
+            let conn = open(&path).unwrap();
+            conn.execute("UPDATE meta SET v='999' WHERE k='schema'", [])
+                .unwrap();
+        }
+        let err = open(&path).unwrap_err().to_string();
+        assert!(err.contains("schema"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_without_a_schema_row_is_refused() {
+        let dir = std::env::temp_dir().join(format!("rushd-noschema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rushd.db");
+        {
+            let conn = open(&path).unwrap();
+            conn.execute("DELETE FROM meta WHERE k='schema'", [])
+                .unwrap();
+        }
+        let err = open(&path).unwrap_err().to_string();
+        assert!(err.contains("schema"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nonempty_store_without_meta_is_refused() {
+        let dir = std::env::temp_dir().join(format!("rushd-nometa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rushd.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE other(x); INSERT INTO other VALUES(1);")
+                .unwrap();
+        }
+        let err = open(&path).unwrap_err().to_string();
+        assert!(err.contains("refusing to open"), "{}", err);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
