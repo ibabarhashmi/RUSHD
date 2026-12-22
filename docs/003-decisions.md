@@ -846,3 +846,33 @@ value) and the schema row that already makes doctor complain.
 
 **Alternatives.** Refusing to start on any bad row (a single corrupt row should
 not take down unrelated work; the command that touches it fails instead).
+
+## D32 — Rushd supports Unix platforms only
+
+**Decision.** A non-Unix build fails at compile time with an explicit error
+instead of silently weakening permissions and process-group handling.
+
+**Why.** The store, token, work root and curl config rely on owner-only Unix
+permissions; the shell tool relies on `sh` and process groups. A silent
+non-Unix fallback would advertise a security boundary it does not enforce.
+
+## D33 — The store refuses an unknown schema
+
+**Decision.** A store is initialized only when the file is new or empty.
+Any existing nonempty store without `meta` is refused. Opening an existing
+store reads `meta.schema` and fails when it is missing, malformed, or different
+from this binary's schema. A fresh store runs the DDL once; an existing store
+re-applies only connection-local pragmas.
+
+**Why.** Running DDL on every open hid version skew and wrote to the meta row
+on every connection. A binary must not guess at a store shape it does not
+know.
+
+## D34 — A reply is identified by its report, not just its text
+
+**Decision.** The reply identity includes the assignment or trigger that
+caused it (plus purpose, channel and text). Retrying one report keeps the
+same id; two reports with identical text get two replies.
+
+**Why.** Content addressing alone collapsed a second identical report into an
+already-sent row, so the operator never saw the second answer.

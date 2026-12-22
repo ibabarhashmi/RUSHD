@@ -8,6 +8,27 @@ capability arrives through the eval gate, not through version bumps.
 ## Unreleased
 
 ### Fixed
+- Egress checks reject URL userinfo, cover extra internal/reserved/multicast
+  ranges, and still pin allowlisted hostnames; curl runs with `-q`, no
+  `CURL_HOME`, and a response-size cap.
+- The store validates `meta.schema` on open, refuses a nonempty store without
+  `meta`, skips repeated DDL/meta writes on an existing store, and fails when
+  owner-only permissions cannot be applied.
+- The CLI brain runs in its own process group, bounds output, propagates pipe
+  read/write errors, and does not wait for descendants holding pipes; tool
+  `edit` preserves file permissions and removes temp files on failure.
+- A deferred effect is not marked done by its old owner, new payloads reset
+  the retry budget, and a full worker pool no longer loses launch work.
+- Loop claims are immediate transactions; interrupted assignments for ended
+  tickets are not revived; a cancelled worker closes its assignment.
+- Worker briefs budget and clip memory per scope, dedupe duplicate scopes, and
+  use the thread's scope for assessment.
+- Project scopes hash the git root, not the launch subdirectory; CLI `--scope`
+  is validated; `nap` accepts block/text and positional scope; `ask` shows
+  tickets and replies after assessment.
+- Handoff freshness compares full-precision mtimes; AAR writes files only
+  after its transaction commits; `wake` exits non-zero when compression is
+  missing.
 - Corrupt `thread_scope.*`, `stopped.*` and `brain` rows fail loudly instead
   of falling back to defaults; the lenient-read allowlist is down to settings
   and the schema row.
