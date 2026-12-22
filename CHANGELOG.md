@@ -8,6 +8,8 @@ capability arrives through the eval gate, not through version bumps.
 ## Unreleased
 
 ### Fixed
+- Non-Unix builds fail at compile time with an explicit platform error instead
+  of weakening Unix permission and process-group guarantees (D32).
 - Egress checks reject URL userinfo, cover extra internal/reserved/multicast
   ranges, and still pin allowlisted hostnames; curl runs with `-q`, no
   `CURL_HOME`, and a response-size cap.

@@ -111,7 +111,7 @@ choice and the alternatives it beat are in
 ## Requirements
 
 - A current stable Rust toolchain (edition 2021).
-- macOS or Linux. The sandbox uses Unix process groups and permission bits.
+- macOS or Linux. The sandbox uses Unix process groups and permission bits; non-Unix builds fail at compile time.
 - `curl` on `PATH` for HTTP brains and the `http` tool.
 - An API key only if you use a keyed provider. Local providers need none.
 

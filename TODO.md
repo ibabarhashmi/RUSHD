@@ -6,7 +6,7 @@ features. A capability is only "done" when `make check` proves it.
 ## Done
 
 - [x] Architecture, invariants I1–I12, acceptance gates G1–G10: `docs/001-architecture.md`
-- [x] Memory: append-only log, aligned pow-2 blocks, budgeted cover, wake/recall/zoom/nap/forget
+- [x] Memory: append-only log, aligned pow-2 blocks, budgeted cover, wake/recall/zoom/nap/forget, linear pending scan
 - [x] Kernel: receive, gate, eval, decide, accept, ticket, input, report, reply
 - [x] Effects: durable queue, coalescing, backoff, crash requeue
 - [x] Worker: isolated directory, bounded tool loop, one report per turn
@@ -18,17 +18,22 @@ features. A capability is only "done" when `make check` proves it.
 - [x] Doctor: invariants I0–I12 with strict mode
 - [x] Evals: memory, kernel, effects, e2e, crash, adversarial, live
 - [x] Handoff generator in Rust; `rushd handoff --check` hard gate; `make check` wires it
-- [x] Compaction protocol at 60% context: the harness plugin writes the handoff and triggers compaction
+- [x] Compaction protocol at 60% context: the harness plugin writes the handoff, triggers compaction, and carries the handoff into the compaction context; `AGENTS.md` makes `./scripts/context.sh` and `HANDOFF.md` the first read after compaction
 - [x] Open-source preparation: license, contributing, security, templates, CI, roadmap
 
 ## Open
 
-- [ ] Lesson stop rule: if fewer than 3 distinct lesson codes repeat within 60 days of counted lessons shipping, stop at counting rather than building the attempt/verdict loop. Measure on 2027-01-30.
-- [ ] Read the handoff after every compaction: `./scripts/context.sh`, then `HANDOFF.md`
-- [ ] Windows support: the crate uses Unix process groups and Unix permission bits
-- [ ] `memory::pending` scans expected slots with `Vec::contains`; use a set so a large log stays linear
+Nothing open.
+
+## Scheduled
+
+- 2027-01-30 — Lesson stop rule: if fewer than 3 distinct lesson codes repeat within 60 days of counted lessons shipping, stop at counting rather than building the attempt/verdict loop (`docs/003-decisions.md`, D16).
 
 ## Known limits (accepted, not defects to fix now)
+
+- Windows is outside v0.1 (`docs/003-decisions.md`, D32). A non-Unix build
+  fails at compile time with `compile_error!`; the sandbox relies on Unix
+  process groups and owner-only permission bits.
 
 - `memory::append` allocates `seq` with `MAX(seq)+1` inside one statement. Under
   concurrent writers on one scope SQLite serialises the writes, so the ids stay
