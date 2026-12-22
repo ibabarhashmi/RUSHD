@@ -601,9 +601,10 @@ fn write_at_scope(conn: &Connection, root: &Path, scope: &str) -> R<(String, Sum
         gauges: recorded.iter().filter(|r| r.kind == Kind::Gauge).count(),
     };
 
-    // The files are written before the commit and keyed by a stable marker, so
-    // a crash between the write and the commit cannot lose a bullet and a
-    // retry cannot duplicate one.
+    // The files are written after the commit: if the commit rolls back, no
+    // lesson file may describe work the store did not keep.  Stable markers
+    // still make a rewrite safe on retry.
+    tx.commit()?;
     let lessons_path = root.join("LESSONS.md");
     let existing = std::fs::read_to_string(&lessons_path).unwrap_or_default();
     let mut bullets: Vec<&LessonState> = Vec::new();
@@ -630,11 +631,10 @@ fn write_at_scope(conn: &Connection, root: &Path, scope: &str) -> R<(String, Sum
         for state in &bullets {
             writeln!(f, "- [{}] {}", state.marker, util::one_line(&state.text))?;
         }
-        crate::store::restrict(&lessons_path);
+        crate::store::restrict(&lessons_path)?;
     }
     let aar_path = root.join("AAR.md");
     crate::store::write_private(&aar_path, text.as_bytes())?;
-    tx.commit()?;
     Ok((text, summary))
 }
 
@@ -969,20 +969,17 @@ mod tests {
         let root = s.dir.join("repo");
         std::fs::create_dir_all(&root).expect("root");
 
-        write_at(&s.conn, &root).expect("write");
+        let scope = crate::config::root_scope(&root);
+        write_at_scope(&s.conn, &root, &scope).expect("write");
 
-        let scope = crate::config::project_scope(&root);
-        assert_ne!(
-            scope,
-            crate::config::default_project(),
-            "the root is not the working directory"
-        );
+        let cwd_scope = crate::config::root_scope(&s.dir);
+        assert_ne!(scope, cwd_scope, "the root is not the working directory");
         assert!(
             memory::len(&s.conn, &scope).expect("len") >= 1,
             "the lesson is in the root's scope"
         );
         assert_eq!(
-            memory::len(&s.conn, &crate::config::default_project()).expect("len"),
+            memory::len(&s.conn, &cwd_scope).expect("len"),
             0,
             "and not in the scope of the directory it was launched from"
         );

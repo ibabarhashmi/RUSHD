@@ -24,7 +24,8 @@ Memory
   note <text> [--scope S]      record one line (max 280 bytes)
   recall <pattern> [--scope S] search the memory
   zoom <a-b> [--scope S]       open a summary node
-  nap [scope]                  compress pending summaries
+  nap [scope] | nap <a-b> "<line>" [--scope S]
+                                compress pending summaries
   forget <a-b> [--scope S]     drop a summary and rebuild it
 
 Work
@@ -141,10 +142,18 @@ impl Opts {
     fn has(&self, name: &str) -> bool {
         self.flags.iter().any(|(k, _)| k == name)
     }
-    fn scope(&self) -> String {
-        self.get("scope")
+    fn scope(&self) -> R<String> {
+        let scope = self
+            .get("scope")
             .map(|s| s.to_string())
-            .unwrap_or_else(config::default_project)
+            .unwrap_or_else(config::default_project);
+        if !config::valid_scope(&scope) {
+            return crate::die(format!(
+                "invalid scope `{}`: use one token of letters, digits, '.', '_', '-' or ':'",
+                scope
+            ));
+        }
+        Ok(scope)
     }
 }
 
@@ -164,7 +173,7 @@ fn cmd_init() -> R<i32> {
     let work = config::work_root();
     std::fs::create_dir_all(&work)?;
     // The work root holds what the worker writes: owner-only, like the store.
-    store::restrict(&work);
+    store::restrict(&work)?;
     let conn = open()?;
     let brain = config::brain_spec(&conn)?;
     println!("rushd home: {}", home.display());
@@ -178,18 +187,23 @@ fn cmd_init() -> R<i32> {
 
 fn cmd_wake(args: &[String]) -> R<i32> {
     let o = parse_opts(args, &["scope"], &[])?;
-    let part: usize = o
-        .positional
-        .first()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-    let snapshot: Option<i64> = o.positional.get(1).and_then(|s| s.parse().ok());
+    let part: usize = match o.positional.first() {
+        Some(s) => s
+            .parse()
+            .map_err(|_| crate::Error::Msg(format!("wake part `{}` is not a number", s)))?,
+        None => 1,
+    };
+    let snapshot: Option<i64> = match o.positional.get(1) {
+        Some(s) => Some(
+            s.parse()
+                .map_err(|_| crate::Error::Msg(format!("wake snapshot `{}` is not a number", s)))?,
+        ),
+        None => None,
+    };
+    let scope = o.scope()?;
     let conn = open()?;
     let budget = Settings::load(&conn).wake_lines;
-    print!(
-        "{}",
-        memory::wake(&conn, &o.scope(), budget, part, snapshot)?
-    );
+    print!("{}", memory::wake(&conn, &scope, budget, part, snapshot)?);
     Ok(0)
 }
 
@@ -200,7 +214,7 @@ fn cmd_note(args: &[String]) -> R<i32> {
         return crate::die("note needs text: rushd note \"<one line>\"");
     }
     let mut conn = open()?;
-    let scope = o.scope();
+    let scope = o.scope()?;
     let seq = store::with_tx(&mut conn, |tx| {
         let seq = memory::append(tx, &scope, &util::today(), &text)?;
         crate::effects::enqueue(tx, "compress", &scope, json!({"scope": scope}), 1)?;
@@ -217,7 +231,8 @@ fn cmd_recall(args: &[String]) -> R<i32> {
         return crate::die("recall needs a pattern");
     }
     let conn = open()?;
-    print!("{}", memory::recall(&conn, &o.scope(), &pattern, 8000)?);
+    let scope = o.scope()?;
+    print!("{}", memory::recall(&conn, &scope, &pattern, 8000)?);
     Ok(0)
 }
 
@@ -226,13 +241,50 @@ fn cmd_zoom(args: &[String]) -> R<i32> {
     let id = o.positional.first().cloned().unwrap_or_default();
     let (lo, hi) = memory::parse_block(&id)?;
     let conn = open()?;
-    print!("{}", memory::zoom(&conn, &o.scope(), lo, hi)?);
+    let scope = o.scope()?;
+    print!("{}", memory::zoom(&conn, &scope, lo, hi)?);
     Ok(0)
 }
 
 fn cmd_nap(args: &[String]) -> R<i32> {
     let o = parse_opts(args, &["scope"], &[])?;
-    let scope = o.scope();
+    if let Some(first) = o.positional.first() {
+        let block_id = first
+            .split_once('-')
+            .is_some_and(|(a, b)| a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok());
+        if block_id {
+            let (lo, hi) = memory::parse_block(first)?;
+            let line = o.positional[1..].join(" ").trim().to_string();
+            if line.is_empty() {
+                return crate::die("nap needs a summary line: rushd nap <a-b> \"<line>\"");
+            }
+            let scope = o.scope()?;
+            let conn = open()?;
+            if !memory::block_put(&conn, &scope, lo, hi, &line)? {
+                return crate::die(format!(
+                    "{} is not the next block to compress in {}: run `rushd wake`",
+                    first, scope
+                ));
+            }
+            println!("compressed #{} in {}", first, scope);
+            return Ok(0);
+        }
+        if o.get("scope").is_some() {
+            return crate::die(
+                "give the scope once, either as `--scope S` or as the positional scope",
+            );
+        }
+    }
+    let scope = match o.positional.first() {
+        Some(s) => s.clone(),
+        None => o.scope()?,
+    };
+    if !config::valid_scope(&scope) {
+        return crate::die(format!(
+            "invalid scope `{}`: use one token of letters, digits, '.', '_', '-' or ':'",
+            scope
+        ));
+    }
     let mut conn = open()?;
     let done = loops::compress(&mut conn, &scope, 64)?;
     println!("compressed {} block(s) in {}", done, scope);
@@ -244,7 +296,8 @@ fn cmd_forget(args: &[String]) -> R<i32> {
     let id = o.positional.first().cloned().unwrap_or_default();
     let (lo, hi) = memory::parse_block(&id)?;
     let conn = open()?;
-    println!("{}", memory::forget(&conn, &o.scope(), lo, hi)?);
+    let scope = o.scope()?;
+    println!("{}", memory::forget(&conn, &scope, lo, hi)?);
     Ok(0)
 }
 
@@ -337,7 +390,22 @@ fn cmd_ask(args: &[String]) -> R<i32> {
     if let Some(eval) = &r.eval {
         println!("queued for assessment: {}", eval);
         loops::drain(&mut conn, 8, true)?;
-        return Ok(0);
+        // The assessor may accept the candidate and start a ticket; show it
+        // exactly like a direct request instead of hiding the result.
+        use rusqlite::OptionalExtension;
+        let ticket: Option<String> = conn
+            .query_row(
+                "SELECT id FROM ticket WHERE origin=?1",
+                rusqlite::params![&r.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(ticket) = ticket else {
+            return Ok(0);
+        };
+        println!("ticket {}", kernel::short_ticket(&ticket));
+        loops::drain(&mut conn, 32, true)?;
+        return report_ticket(&conn, &ticket);
     }
     let ticket = match (&r.decision, r.fanned.first()) {
         (Some(ticket), _) => {
@@ -357,10 +425,14 @@ fn cmd_ask(args: &[String]) -> R<i32> {
         }
     };
     loops::drain(&mut conn, 32, true)?;
+    report_ticket(&conn, &ticket)
+}
+
+fn report_ticket(conn: &Connection, ticket: &str) -> R<i32> {
     let replies: Vec<(String, String)> = {
         let mut st =
             conn.prepare("SELECT purpose, text FROM reply WHERE ticket=?1 ORDER BY rowid")?;
-        let rows = st.query_map([&ticket], |r| {
+        let rows = st.query_map([ticket], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
@@ -368,7 +440,7 @@ fn cmd_ask(args: &[String]) -> R<i32> {
     for (purpose, text) in replies {
         println!("[{}] {}", purpose, text);
     }
-    let t = kernel::ticket(&conn, &ticket)?;
+    let t = kernel::ticket(conn, ticket)?;
     println!("stage: {}", t.stage);
     Ok(0)
 }
@@ -421,6 +493,9 @@ fn work_hint(conn: &Connection) -> R<String> {
 
 fn cmd_poll(args: &[String]) -> R<i32> {
     let o = parse_opts(args, &["file", "url", "thread"], &[])?;
+    if o.get("file").is_some() && o.get("url").is_some() {
+        return crate::die("poll takes one of --file PATH or --url URL, not both");
+    }
     let thread = o.get("thread").unwrap_or("poll").to_string();
     let mut conn = open()?;
     let got = if let Some(path) = o.get("file") {

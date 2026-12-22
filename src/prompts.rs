@@ -58,15 +58,31 @@ pub fn worker_brief(
         )
         .unwrap_or_default();
     let s = Settings::load(conn);
-    let wake = memory::wake_many(
-        conn,
-        &[
-            "global".to_string(),
-            t.scope.clone(),
-            format!("ticket:{}", ticket),
-        ],
-        s.wake_lines,
-    )?;
+    let mut scopes = vec!["global".to_string()];
+    if t.scope != "global" {
+        scopes.push(t.scope.clone());
+    }
+    let ticket_scope = format!("ticket:{}", ticket);
+    if !scopes.contains(&ticket_scope) {
+        scopes.push(ticket_scope);
+    }
+    // Budget and clip per scope: the ticket scope must survive even when the
+    // global log alone would fill the whole brief.
+    let share = (s.wake_lines / scopes.len()).max(8);
+    let per_scope_chars = 2200;
+    let mut sections = Vec::new();
+    for scope in scopes {
+        let wake = memory::wake_many(conn, &[scope], share)?;
+        if wake.len() > per_scope_chars {
+            sections.push(format!(
+                "{}\n[memory clipped; use recall for more]",
+                util::clip(&wake, per_scope_chars)
+            ));
+        } else {
+            sections.push(wake);
+        }
+    }
+    let wake = sections.join("\n");
     let mut out = String::new();
     out.push_str(&format!("ASSIGNMENT: {}\n", util::clip(&t.title, 200)));
     out.push_str(&format!(
@@ -91,6 +107,8 @@ pub fn worker_brief(
 /// The assessment contract for an inferred candidate.
 pub fn assessment_prompt(conn: &Connection, eval: &str) -> R<String> {
     let cand = kernel::eval_candidate(conn, eval)?;
+    let thread = cand.get("thread").and_then(|v| v.as_str()).unwrap_or("");
+    let scope = kernel::thread_scope(conn, thread)?;
     Ok(format!(
         r#"Assess this candidate. Decide whether it asks for new work on this project.
 
@@ -112,7 +130,7 @@ Answer with exactly one JSON object:
 {{"thought":"...","tool":"finish","args":{{"outcome":"accept|ignore","scope":"{scope}","reason":"one sentence","evidence":"quoted words"}}}}
 "#,
         candidate = serde_json::to_string_pretty(&cand).unwrap_or_default(),
-        scope = crate::config::default_project()
+        scope = scope
     ))
 }
 

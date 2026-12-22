@@ -340,13 +340,14 @@ pub fn nap_prompt(conn: &Connection, scope: &str, lo: i64, hi: i64, left: usize)
     Ok(format!(
         "Compress memories #{} of scope `{}` into one line of at most {} bytes.\n\
          Keep what has lasting effect, drop what does not. Invent nothing.\n\n{}\n{}\n\
-         Run: rushd nap {} \"<your line>\"",
+         Run: rushd nap {} \"<your line>\" --scope {}",
         fmt_block(lo, hi - 1),
         scope,
         Settings::load(conn).entry_chars,
         body,
         tail,
-        fmt_block(lo, hi - 1)
+        fmt_block(lo, hi - 1),
+        scope
     ))
 }
 
@@ -418,7 +419,7 @@ pub fn wake(
     }
     let lines = match cover_lines(conn, scope, budget, t)? {
         Ok(lines) => lines,
-        Err(msg) => return Ok(msg),
+        Err(msg) => return crate::die(msg),
     };
     let s = Settings::load(conn);
     let parts = paginate(&lines, s.part_lines, s.part_chars);

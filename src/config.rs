@@ -44,19 +44,28 @@ pub fn project_scope(root: &Path) -> String {
             return v;
         }
     }
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let hash = crate::util::key(&[&canonical.to_string_lossy()]);
+    root_scope(root)
+}
+
+/// The scope derived from a directory alone, without the environment override.
+pub(crate) fn root_scope(root: &Path) -> String {
+    // Resolve the owning root first: a command run in a subdirectory must
+    // hash the same git root, not just borrow its name.
+    let mut repo = root;
     let mut at = root;
     loop {
         if at.join(".git").exists() {
-            return format!("project:{}-{}", scope_name(at), &hash[..8]);
+            repo = at;
+            break;
         }
         match at.parent() {
             Some(p) => at = p,
             None => break,
         }
     }
-    format!("project:{}-{}", scope_name(root), &hash[..8])
+    let canonical = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let hash = crate::util::key(&[&canonical.to_string_lossy()]);
+    format!("project:{}-{}", scope_name(repo), &hash[..8])
 }
 
 fn scope_name(root: &Path) -> String {
@@ -82,7 +91,7 @@ fn scope_name(root: &Path) -> String {
 }
 
 /// A scope is operator-supplied text that reaches prompts: keep it one safe token.
-fn valid_scope(s: &str) -> bool {
+pub(crate) fn valid_scope(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.chars()
@@ -1020,8 +1029,8 @@ mod tests {
         for p in [&a, &b] {
             std::fs::create_dir_all(p.join(".git")).unwrap();
         }
-        let sa = project_scope(&a);
-        let sb = project_scope(&b);
+        let sa = root_scope(&a);
+        let sb = root_scope(&b);
         assert_ne!(sa, sb, "two roots named repo must not share a scope");
         assert!(sa.starts_with("project:repo-"), "{}", sa);
         assert!(valid_scope(&sa));
