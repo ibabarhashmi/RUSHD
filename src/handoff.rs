@@ -33,7 +33,7 @@ pub struct Facts {
     pub open_todo: Vec<String>,
     pub done_todo: Vec<String>,
     pub gate_tail: Vec<String>,
-    pub newest_source: Option<(String, i64)>,
+    pub newest_source: Option<(String, u128)>,
     pub invariants: Vec<String>,
     pub docs: Vec<String>,
     pub store: Option<String>,
@@ -56,11 +56,11 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-fn mtime(path: &Path) -> Option<i64> {
+fn mtime(path: &Path) -> Option<u128> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
     let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(dur.as_secs() as i64)
+    Some(dur.as_secs() as u128 * 1_000_000_000 + dur.subsec_nanos() as u128)
 }
 
 /// Files whose change invalidates a handoff.
@@ -136,7 +136,7 @@ pub fn gather(root: &Path) -> Facts {
         })
         .unwrap_or_default();
 
-    let mut newest: Option<(String, i64)> = None;
+    let mut newest: Option<(String, u128)> = None;
     for f in tracked_files(root) {
         if let Some(t) = mtime(&f) {
             let name = f

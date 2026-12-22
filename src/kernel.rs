@@ -418,53 +418,64 @@ pub fn evaluate_due(conn: &mut Connection) -> R<usize> {
     };
     let mut started = 0;
     for (id, thread) in queued {
-        // Merge the rest of this thread's queued evals into this one.
-        let others: Vec<(String, String)> = {
-            let mut st = conn.prepare(
-                "SELECT id, trigger_ids FROM eval WHERE state='queued' AND thread=?1 AND id<>?2",
-            )?;
-            let rows = st.query_map(params![thread, id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let raw = match trigger_ids(conn, &id) {
-            Ok(raw) => raw,
-            Err(crate::Error::Db(rusqlite::Error::QueryReturnedNoRows)) => continue,
-            Err(e) => return Err(e),
-        };
-        let mut ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-        for (oid, oids) in others {
-            let more: Vec<String> = serde_json::from_str(&oids).unwrap_or_default();
-            for t in more {
-                if !ids.contains(&t) {
-                    ids.push(t);
+        let did_start = store::with_tx(conn, |tx| {
+            let raw = match queued_trigger_ids(tx, &id) {
+                Ok(raw) => raw,
+                Err(crate::Error::Db(rusqlite::Error::QueryReturnedNoRows)) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            // Merge the rest of this thread's queued evals into this one.
+            let others: Vec<(String, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT id, trigger_ids FROM eval WHERE state='queued' AND thread=?1 AND id<>?2",
+                )?;
+                let rows = st.query_map(params![thread, id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            for (_, oids) in &others {
+                let more: Vec<String> = serde_json::from_str(oids).unwrap_or_default();
+                for t in more {
+                    if !ids.contains(&t) {
+                        ids.push(t);
+                    }
                 }
             }
-            conn.execute("DELETE FROM eval WHERE id=?1", params![oid])?;
-            conn.execute(
-                "DELETE FROM effect WHERE kind='assess' AND key=?1",
-                params![oid],
+            let claimed = tx.execute(
+                "UPDATE eval SET state='running', trigger_ids=?2, attempts=attempts+1
+                 WHERE id=?1 AND state='queued'",
+                params![id, json!(ids).to_string()],
             )?;
+            if claimed != 1 {
+                return Ok(false);
+            }
+            for (oid, _) in others {
+                tx.execute("DELETE FROM eval WHERE id=?1", params![oid])?;
+                tx.execute(
+                    "DELETE FROM effect WHERE kind='assess' AND key=?1",
+                    params![oid],
+                )?;
+            }
+            store::emit(
+                tx,
+                "eval.started",
+                Some(&id),
+                json!({"thread": thread, "triggers": ids}),
+            )?;
+            Ok(true)
+        })?;
+        if did_start {
+            started += 1;
         }
-        conn.execute(
-            "UPDATE eval SET state='running', trigger_ids=?2, attempts=attempts+1 WHERE id=?1",
-            params![id, json!(ids).to_string()],
-        )?;
-        store::emit(
-            conn,
-            "eval.started",
-            Some(&id),
-            json!({"thread": thread, "triggers": ids}),
-        )?;
-        started += 1;
     }
     Ok(started)
 }
 
-fn trigger_ids(conn: &Connection, eval: &str) -> R<String> {
+fn queued_trigger_ids(conn: &Connection, eval: &str) -> R<String> {
     Ok(conn.query_row(
-        "SELECT trigger_ids FROM eval WHERE id=?1",
+        "SELECT trigger_ids FROM eval WHERE id=?1 AND state='queued'",
         params![eval],
         |r| r.get(0),
     )?)
@@ -607,11 +618,15 @@ fn accept_in(
     reason: &str,
     strength: &str,
 ) -> R<String> {
-    if let Ok(existing) = conn.query_row(
-        "SELECT id FROM ticket WHERE origin=?1",
-        params![trigger],
-        |r| r.get::<_, String>(0),
-    ) {
+    if let Some(existing) = {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT id FROM ticket WHERE origin=?1",
+            params![trigger],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    } {
         return Ok(existing);
     }
     let (thread, source, actor, at) = conn.query_row(
@@ -669,6 +684,7 @@ fn accept_in(
     queue_reply(
         conn,
         &ticket,
+        trigger,
         Some(trigger),
         "acknowledgement",
         &thread,
@@ -868,14 +884,22 @@ pub fn report(
 
     match kind {
         ReportKind::Ready => {
-            queue_reply(&tx, ticket_id, None, "result", &t.thread, text)?;
+            queue_reply(&tx, ticket_id, assignment, None, "result", &t.thread, text)?;
         }
         ReportKind::Blocked | ReportKind::Failed => {
             let msg = match question {
                 Some(q) => format!("{} — {}", util::clip(text, 600), q),
                 None => util::clip(text, 800),
             };
-            queue_reply(&tx, ticket_id, None, "attention", &t.thread, &msg)?;
+            queue_reply(
+                &tx,
+                ticket_id,
+                assignment,
+                None,
+                "attention",
+                &t.thread,
+                &msg,
+            )?;
         }
         ReportKind::Dropped => {
             end_ticket(&tx, ticket_id, "dropped")?;
@@ -906,8 +930,8 @@ pub fn report(
         Some(ticket_id),
         json!({"kind": kind.as_str()}),
     )?;
+    ticket_stage(&tx, ticket_id)?;
     tx.commit()?;
-    ticket_stage(conn, ticket_id)?;
     Ok(())
 }
 
@@ -925,12 +949,16 @@ pub fn latest_report(conn: &Connection, ticket: &str) -> Option<(String, String,
 pub fn queue_reply(
     conn: &Connection,
     ticket: &str,
+    dedupe: &str,
     trigger: Option<&str>,
     purpose: &str,
     channel: &str,
     text: &str,
 ) -> R<String> {
-    let id = util::short("rep", &[ticket, purpose, channel, text]);
+    // The discriminator keeps a second identical report (same text) from
+    // colliding with an already-sent reply, while a retry of one report keeps
+    // the same id.
+    let id = util::short("rep", &[ticket, dedupe, purpose, channel, text]);
     let inserted = conn.execute(
         "INSERT OR IGNORE INTO reply(id,ticket,trigger,purpose,channel,text,state,at)
          VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
@@ -1028,6 +1056,17 @@ fn new_assignment(conn: &Connection, ticket: &str) -> R<String> {
 /// The launch effect is keyed by the assignment, not by the ticket: a launch
 /// that is already running must not swallow the next assignment's work.
 pub fn ensure_assignment(conn: &Connection, ticket: &str) -> R<String> {
+    let state: String = conn.query_row(
+        "SELECT state FROM ticket WHERE id=?1",
+        params![ticket],
+        |r| r.get(0),
+    )?;
+    if state != "open" {
+        return crate::die(format!(
+            "assignments belong to open tickets: {} is {}",
+            ticket, state
+        ));
+    }
     if let Some((aid, state)) = assignment_for(conn, ticket) {
         if state == "pending" || state == "running" {
             return Ok(aid);
@@ -1673,12 +1712,21 @@ mod tests {
     #[test]
     fn a_reply_is_queued_once() {
         let conn = mem();
-        let id = queue_reply(&conn, "tkt_1", None, "result", "cli:main", "all done").unwrap();
-        let id2 = queue_reply(&conn, "tkt_1", None, "result", "cli:main", "all done").unwrap();
-        assert_eq!(id, id2, "the reply row is content addressed");
+        let id = queue_reply(&conn, "tkt_1", "r1", None, "result", "cli:main", "all done").unwrap();
+        let id2 =
+            queue_reply(&conn, "tkt_1", "r1", None, "result", "cli:main", "all done").unwrap();
+        assert_eq!(id, id2, "the reply row is content addressed by report");
         let replies = crate::effects::due(&conn, 10).unwrap();
         let count = replies.iter().filter(|e| e.kind == "reply").count();
         assert_eq!(count, 1, "the same reply must not be sent twice");
+    }
+
+    #[test]
+    fn a_second_report_with_the_same_text_gets_its_own_reply() {
+        let conn = mem();
+        let a = queue_reply(&conn, "tkt_1", "asg_1", None, "result", "cli:main", "same").unwrap();
+        let b = queue_reply(&conn, "tkt_1", "asg_2", None, "result", "cli:main", "same").unwrap();
+        assert_ne!(a, b, "two reports are two replies even with the same text");
     }
 
     #[test]

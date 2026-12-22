@@ -189,8 +189,10 @@ fn doctor_gate() -> Outcome {
             return crate::die(format!("the doctor found a problem:\n{}", report.render()));
         }
         Ok(format!(
-            "{} checks · 0 failed · 0 warnings",
-            report.checks.len()
+            "{} checks · {} failed · {} warnings",
+            report.checks.len(),
+            report.fails().len(),
+            report.warns().len()
         ))
     };
     match run() {
@@ -689,7 +691,8 @@ mod tests {
 
     #[test]
     fn memory_and_kernel_gates_pass() {
-        assert!(memory_gate().ok, "{}", memory_gate().detail);
+        let memory = memory_gate();
+        assert!(memory.ok, "{}", memory.detail);
         assert!(kernel_gate().ok);
     }
 

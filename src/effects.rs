@@ -37,7 +37,7 @@ pub fn enqueue(
         "INSERT INTO effect(kind,key,payload,state,due_at,attempts,created_at)
          VALUES(?1,?2,?3,'due',?4,0,?5)
          ON CONFLICT(kind,key) WHERE state IN ('due','running')
-         DO UPDATE SET payload=excluded.payload, due_at=excluded.due_at, state='due'
+         DO UPDATE SET payload=excluded.payload, due_at=excluded.due_at, state='due', attempts=0
          WHERE effect.state='due'",
         params![kind, key, payload.to_string(), due, now],
     )?;
@@ -78,9 +78,14 @@ pub fn claim(conn: &Connection, id: i64) -> R<bool> {
     Ok(n == 1)
 }
 
-pub fn complete(conn: &Connection, id: i64) -> R<()> {
-    conn.execute("UPDATE effect SET state='done' WHERE id=?1", params![id])?;
-    Ok(())
+pub fn complete(conn: &Connection, id: i64) -> R<bool> {
+    // A handler may re-queue its row (defer) while still returning Ok: only a
+    // row this drainer still owns is complete.
+    let n = conn.execute(
+        "UPDATE effect SET state='done' WHERE id=?1 AND state='running'",
+        params![id],
+    )?;
+    Ok(n == 1)
 }
 
 /// Retry with exponential backoff. `transient=false` gives up at once.
@@ -171,6 +176,40 @@ mod tests {
         let due = due(&conn, 10).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].payload["n"], 2);
+    }
+
+    #[test]
+    fn deferred_work_is_not_completed_by_its_old_owner() {
+        let conn = mem();
+        let id = enqueue(&conn, "launch", "k", json!({}), 0).unwrap();
+        assert!(claim(&conn, id).unwrap());
+        defer(&conn, id, 2).unwrap();
+        assert!(!complete(&conn, id).unwrap(), "a deferred row is not done");
+        let state: String = conn
+            .query_row("SELECT state FROM effect WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "due");
+    }
+
+    #[test]
+    fn new_work_resets_the_retry_budget() {
+        let conn = mem();
+        let id = enqueue(&conn, "reply", "k", json!({"n":1}), 0).unwrap();
+        assert!(claim(&conn, id).unwrap());
+        fail(&conn, id, "transient", true).unwrap();
+        let attempts: i64 = conn
+            .query_row("SELECT attempts FROM effect WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(attempts, 1);
+        enqueue(&conn, "reply", "k", json!({"n":2}), 0).unwrap();
+        let attempts: i64 = conn
+            .query_row("SELECT attempts FROM effect WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(attempts, 0, "new payload starts a fresh retry budget");
     }
 
     #[test]

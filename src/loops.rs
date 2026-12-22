@@ -32,10 +32,13 @@ pub fn run_worker(
     brain_spec: &str,
 ) -> R<()> {
     let t = kernel::ticket(conn, ticket)?;
+    if t.dir.trim().is_empty() {
+        return crate::die(format!("ticket {} has no working directory", ticket));
+    }
     let settings = Settings::load(conn);
     let dir = std::path::PathBuf::from(&t.dir);
     std::fs::create_dir_all(&dir)?;
-    crate::store::restrict(&dir);
+    crate::store::restrict(&dir)?;
     kernel::start_assignment(conn, assignment)?;
     kernel::set_assignment_pid(conn, assignment, std::process::id() as i64)?;
 
@@ -156,6 +159,13 @@ pub fn run_worker(
             &input_ids,
         )?;
     }
+    if cancelled {
+        conn.execute(
+            "UPDATE assignment SET state='ended', ended_at=?2
+             WHERE id=?1 AND state<>'ended'",
+            rusqlite::params![assignment, util::now()],
+        )?;
+    }
     conn.execute(
         "UPDATE session SET turns=turns+?2 WHERE id=?1",
         rusqlite::params![session, turns as i64],
@@ -208,7 +218,7 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
                 std::thread::spawn(move || match store::open_default() {
                     Ok(mut c) => {
                         if let Err(err) = run_worker(&mut c, &ticket2, &assignment2, &spec) {
-                            let _ = kernel::report(
+                            if let Err(rep) = kernel::report(
                                 &mut c,
                                 &ticket2,
                                 &assignment2,
@@ -216,7 +226,12 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
                                 &format!("worker crashed: {}", err),
                                 None,
                                 &[],
-                            );
+                            ) {
+                                eprintln!(
+                                    "rushd: worker {} crashed ({}); report failed: {}",
+                                    assignment2, err, rep
+                                );
+                            }
                         }
                     }
                     Err(err) => eprintln!("rushd: worker could not open the store: {}", err),
@@ -275,7 +290,7 @@ pub fn handle(conn: &mut Connection, e: &Effect, inline_launch: bool) -> R<()> {
                     opts.mode(0o600);
                 }
                 let mut f = opts.open(&path)?;
-                crate::store::restrict(&path);
+                crate::store::restrict(&path)?;
                 f.write_all(line.as_bytes())?;
                 f.flush()?;
             }
@@ -411,11 +426,12 @@ pub fn drain(conn: &mut Connection, max: usize, inline_launch: bool) -> R<usize>
             }
             match handle(conn, &e, inline_launch) {
                 Ok(()) => {
-                    effects::complete(conn, e.id)?;
-                    // The fault that wrote this row is over: the effect works
-                    // now, so the row must not hold the release gate red.
-                    store::clear_problem(conn, "effect", &format!("{}:{}", e.kind, e.key))?;
-                    ran += 1;
+                    if effects::complete(conn, e.id)? {
+                        // The fault that wrote this row is over: the effect works
+                        // now, so the row must not hold the release gate red.
+                        store::clear_problem(conn, "effect", &format!("{}:{}", e.kind, e.key))?;
+                        ran += 1;
+                    }
                 }
                 Err(err) => {
                     let transient = is_transient(&err);
@@ -512,7 +528,9 @@ pub fn serve(conn: &mut Connection) -> R<()> {
     );
     loop {
         let settings = Settings::load(conn);
-        pass_and_record(conn)?;
+        if let Err(e) = pass_and_record(conn) {
+            eprintln!("rushd: pass: {e}");
+        }
         std::thread::sleep(Duration::from_secs(settings.pass_secs));
     }
 }
@@ -545,8 +563,12 @@ fn record_pass(conn: &mut Connection, outcome: R<(usize, usize)>) -> R<()> {
 /// Claim the store for this process.  A second live instance must not
 /// requeue the first instance's running effects: that would run the work
 /// twice.
-pub fn claim_instance(conn: &Connection) -> R<bool> {
-    let holder: Option<i64> = store::kv_get_i64_strict(conn, "instance.pid")?;
+pub fn claim_instance(conn: &mut Connection) -> R<bool> {
+    // Read, liveness check and write are one immediate transaction: two
+    // daemons starting after a crash must not both see the old dead pid and
+    // both claim the store.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let holder: Option<i64> = store::kv_get_i64_strict(&tx, "instance.pid")?;
     let me = std::process::id() as i64;
     if let Some(pid) = holder {
         if pid <= 0 {
@@ -563,7 +585,8 @@ pub fn claim_instance(conn: &Connection) -> R<bool> {
             return Ok(false);
         }
     }
-    store::kv_set(conn, "instance.pid", &json!(me))?;
+    store::kv_set(&tx, "instance.pid", &json!(me))?;
+    tx.commit()?;
     Ok(true)
 }
 
@@ -590,16 +613,33 @@ pub fn watchdog_startup(conn: &mut Connection) -> R<Vec<String>> {
     let running = kernel::running_assignments(conn)?;
     for (assignment, ticket, _pid, _) in running {
         // The host died while this assignment ran: the work is interrupted,
-        // not finished.  Give the ticket a fresh assignment and queue it.
+        // not finished.  Give an open ticket a fresh assignment and queue it.
         conn.execute(
             "UPDATE assignment SET state='ended', ended_at=?2 WHERE id=?1",
             rusqlite::params![assignment, util::now()],
         )?;
-        kernel::ensure_assignment(conn, &ticket)?;
-        actions.push(format!(
-            "resumed assignment for {}",
-            kernel::short_ticket(&ticket)
-        ));
+        let open: Option<String> = {
+            use rusqlite::OptionalExtension;
+            conn.query_row(
+                "SELECT state FROM ticket WHERE id=?1",
+                rusqlite::params![&ticket],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if open.as_deref() == Some("open") {
+            kernel::ensure_assignment(conn, &ticket)?;
+            actions.push(format!(
+                "resumed assignment for {}",
+                kernel::short_ticket(&ticket)
+            ));
+        } else {
+            actions.push(format!(
+                "closed interrupted assignment for {} ticket {}",
+                open.as_deref().unwrap_or("missing"),
+                kernel::short_ticket(&ticket)
+            ));
+        }
     }
     // The store must not grow without bound: old tool output and transcripts
     // are working memory, not the permanent log.
@@ -688,7 +728,15 @@ pub fn watchdog_light(conn: &mut Connection) -> R<()> {
         let t = memory::len(conn, &scope)?;
         let pending = memory::pending_count(conn, &scope, t)?;
         if pending > 0 {
-            effects::enqueue(conn, "compress", &scope, json!({"scope": scope}), 0)?;
+            let live: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM effect
+                 WHERE kind='compress' AND key=?1 AND state IN ('due','running')",
+                rusqlite::params![&scope],
+                |r| r.get(0),
+            )?;
+            if live == 0 {
+                effects::enqueue(conn, "compress", &scope, json!({"scope": scope}), 0)?;
+            }
         }
     }
     // Retention runs once a day: the store must not grow without bound, but
@@ -968,9 +1016,9 @@ mod tests {
         // cannot be a process id: the row is corrupt.  Overwriting it would
         // make the corruption disappear and let a second instance claim the
         // store, so the claim fails and names the key.
-        let conn = mem();
+        let mut conn = mem();
         store::kv_set(&conn, "instance.pid", &json!(-1)).unwrap();
-        let err = claim_instance(&conn).unwrap_err();
+        let err = claim_instance(&mut conn).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("instance.pid"),
@@ -1002,9 +1050,9 @@ mod tests {
     fn a_malformed_instance_pid_stops_the_claim_instead_of_ignoring_it() {
         // Ignoring a broken pid could let a second instance requeue the first
         // instance's running effects: the work would run twice.
-        let conn = mem();
+        let mut conn = mem();
         store::kv_set(&conn, "instance.pid", &json!("not-a-number")).unwrap();
-        let err = claim_instance(&conn).unwrap_err();
+        let err = claim_instance(&mut conn).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("instance.pid"),
